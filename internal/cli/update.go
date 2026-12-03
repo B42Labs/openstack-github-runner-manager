@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"os/signal"
 	"sort"
 	"strconv"
@@ -62,6 +63,7 @@ type updateFlags struct {
 	readyTimeout time.Duration
 	assumeYes    bool
 
+	plexd   plexdSettings
 	connect connectSettings
 }
 
@@ -91,6 +93,7 @@ func parseUpdateFlags(args []string, out io.Writer) (*updateFlags, error) {
 	fs.DurationVar(&f.idleTimeout, "idle-timeout", 0, "give up on an instance whose runner stays busy this long (0 = wait as long as it takes)")
 	fs.DurationVar(&f.readyTimeout, "ready-timeout", defaultUpdateReadyTimeout, "how long to wait for a rebuilt runner to come online before moving on to the next instance (0 = do not wait)")
 	fs.BoolVar(&f.assumeYes, "yes", false, "do not prompt for confirmation before replacing instances")
+	bindPlexdFlags(fs, &f.plexd)
 	bindConnectFlags(fs, &f.connect)
 
 	if err := fs.Parse(args); err != nil {
@@ -157,6 +160,9 @@ func runUpdate(args []string, env *Env) error {
 	// flags were given, before touching the cloud. The per-instance shape is
 	// resolved later, against each instance being replaced.
 	cfg := configFromUpdateFlags(f)
+	if cfg.Plexd, err = f.plexd.resolve(os.Getenv, os.ReadFile); err != nil {
+		return err
+	}
 	probe := rebuildConfig(f, cfg, nil, nil)
 	if err := probe.Validate(); err != nil {
 		return err
@@ -346,6 +352,7 @@ func replaceInstance(ctx context.Context, f *updateFlags, cfg config.Config, nam
 		DiskGuard:          cfg.DiskGuard,
 		DiskGuardThreshold: cfg.DiskGuardThreshold,
 		DiskGuardInterval:  cfg.DiskGuardInterval,
+		Plexd:              cloudInitPlexd(cfg.Plexd),
 	})
 	if err != nil {
 		return fmt.Errorf("render user-data: %w", err)
@@ -363,6 +370,7 @@ func replaceInstance(ctx context.Context, f *updateFlags, cfg config.Config, nam
 		AvailabilityZone:           cfg.AvailabilityZone,
 		RepoURL:                    repo,
 		Labels:                     cfg.Labels,
+		PlexdProject:               plexdProject(cfg.Plexd),
 		KeyOutPath:                 cfg.KeyOutPath,
 		DeleteVolumesOnTermination: cfg.DeleteVolumesOnTermination,
 		UserData:                   map[int][]byte{idx: userData},
@@ -384,6 +392,10 @@ func replaceInstance(ctx context.Context, f *updateFlags, cfg config.Config, nam
 		}
 	}
 	fmt.Fprintf(env.Stdout, "%s: rebuilt (%s); cloud-init now upgrades packages, runs install.sh, and reboots.\n", tag, status)
+	if srv != nil {
+		printPlexdLeftovers(env.Stdout, []openstack.ServerRef{*srv})
+	}
+	printPlexdAccess(env.Stdout, cfg.Plexd, rebuiltServers(fleet, runnerName))
 
 	return waitOnline(ctx, f, gh, repo, runnerName, tag, env.Stdout)
 }
@@ -567,6 +579,10 @@ func printUpdatePlan(out io.Writer, f *updateFlags, names naming.Scheme, cfg con
 	fmt.Fprintln(out, "                 flavor, volume, image, zone, and labels are kept from the instance it replaces")
 	fmt.Fprintln(out, "                 unless a flag overrides them (the shape after the arrow is what is built)")
 	fmt.Fprintf(out, "                 (disk guard %s)\n", diskGuardSummary(cfg))
+	fmt.Fprintf(out, "                 (plexd %s)\n", plexdSummary(cfg.Plexd))
+	for _, w := range plexdDropWarnings(names, cfg, fleet, targets) {
+		fmt.Fprintf(out, "  ! %s\n", w)
+	}
 
 	idle := "as long as it takes"
 	if f.idleTimeout > 0 {
@@ -577,6 +593,37 @@ func printUpdatePlan(out io.Writer, f *updateFlags, names naming.Scheme, cfg con
 		ready = "waited for up to " + f.readyTimeout.String()
 	}
 	fmt.Fprintf(out, "  Wait         : idle checked every %s, %s; the rebuilt runner is %s before the next instance\n", f.pollInterval, idle, ready)
+}
+
+// plexdDropWarnings lists the targets that enrolled with plexd but whose
+// rebuild will not, because this update has no -plexd-api. The plexd settings
+// are not read back from an instance - the token and the CA are not recorded
+// anywhere - so they follow the flags like the disk guard does, and the
+// operator gets told before plexsphere access to the instance goes away.
+func plexdDropWarnings(names naming.Scheme, cfg config.Config, fleet *openstack.Fleet, targets []int) []string {
+	if cfg.Plexd != nil {
+		return nil
+	}
+	var warnings []string
+	for _, idx := range targets {
+		if srv, _ := instanceAt(names, fleet, idx); srv != nil && srv.PlexdProject != "" {
+			warnings = append(warnings, fmt.Sprintf("%s enrolled with plexd (project %s); without -plexd-api its rebuild does not", srv.Name, srv.PlexdProject))
+		}
+	}
+	return warnings
+}
+
+// rebuiltServers picks the rebuilt instance out of a reconcile result.
+func rebuiltServers(fleet *openstack.Fleet, name string) []openstack.ServerRef {
+	var out []openstack.ServerRef
+	if fleet != nil {
+		for _, s := range fleet.Servers {
+			if s.Name == name {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 // shapeSummary renders the resolved shape of one rebuild on a line.

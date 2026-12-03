@@ -53,6 +53,12 @@ const KeyRepo = "ogrm:repo"
 // instance created without extra labels records nothing.
 const KeyLabels = "ogrm:labels"
 
+// KeyPlexd records the plexsphere Project an instance's plexd agent enrolled
+// into, so `delete` and `update` can name the Nodes they leave behind in
+// plexsphere. Like KeyRepo it is nova server metadata. An instance created
+// without plexd records nothing.
+const KeyPlexd = "ogrm:plexd-project"
+
 // Role is the kind of resource a label set describes. It is the one label that
 // differs between the resources of a single cluster.
 type Role string
