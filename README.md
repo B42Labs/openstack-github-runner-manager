@@ -584,7 +584,8 @@ serve it.
 
 ## Prerequisites
 
-- **Go 1.26** to build.
+- **Docker** to build: `make` runs Go in a `golang` container. With
+  `LOCAL=1` it uses a host **Go 1.26** toolchain instead.
 - **OpenStack credentials** for a project with quota for the resources above
   and access to the external network (`public`). The tool authenticates with
   the ambient credentials, exactly like `python-openstackclient`:
@@ -616,6 +617,24 @@ make test-disk-guard      # only the disk guard's decision table
 make test-upgrade-config  # only the parse of the needrestart and apt files
 make vet
 ```
+
+Every `go` call runs in a throw-away `golang` container whose tag follows the
+`go` directive in `go.mod`, so the host needs Docker, but no Go toolchain.
+The module and build caches live in the Docker volume `ogrm-go-cache`, so only
+the first build downloads and compiles everything. `make build` builds for the
+operating system and architecture it runs on, with cgo off, so `bin/ogrm` is a
+static binary that runs on the machine that built it, macOS included.
+
+```shell
+make build LOCAL=1                     # use the host's Go instead
+make build GOOS=linux GOARCH=arm64     # cross-compile
+make build CONTAINER_ENGINE=podman     # Podman instead of Docker
+docker volume rm ogrm-go-cache         # drop the caches
+```
+
+Rootless Podman also needs `CONTAINER_RUN_ARGS=--userns=keep-id`, so the
+container writes into the checkout as you. `make lint` and the shell tests
+still run on the host.
 
 Or install the command straight into your Go bin directory. Note that `go
 install` names the binary after the last element of the module path, so rename

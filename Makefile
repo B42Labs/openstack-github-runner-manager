@@ -22,6 +22,37 @@ COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 
+# Every go and gofmt call runs in a throw-away golang container by default, so
+# a checkout builds and tests anywhere Docker runs, without a Go toolchain on
+# the host. The image follows the go directive in go.mod. The module and build
+# caches live in the named volume $(GO_CACHE_VOLUME), so only the first run
+# downloads and compiles everything. LOCAL=1 uses the host's own toolchain:
+#   make build LOCAL=1
+# CONTAINER_ENGINE=podman swaps the engine (rootless Podman also needs
+# CONTAINER_RUN_ARGS=--userns=keep-id to write into the checkout).
+CONTAINER_ENGINE   ?= docker
+GO_VERSION         ?= $(shell awk '/^go /{print $$2; exit}' go.mod)
+GO_IMAGE           ?= docker.io/library/golang:$(GO_VERSION)
+GO_CACHE_VOLUME    ?= ogrm-go-cache
+CONTAINER_RUN_ARGS ?=
+
+ifeq ($(LOCAL),1)
+GO_RUN :=
+else
+GO_RUN := $(CONTAINER_ENGINE) run --rm \
+	--user "$$(id -u):$$(id -g)" \
+	--volume "$(CURDIR):/src" --workdir /src \
+	--volume $(GO_CACHE_VOLUME):/go --env GOCACHE=/go/cache \
+	$(CONTAINER_RUN_ARGS) $(GO_IMAGE)
+endif
+
+# build targets the OS and architecture make runs on, so bin/ogrm runs here
+# even when the container is Linux and the host is not. CGO stays off: the
+# static binary does not depend on the C library of the container it was
+# built in. Cross-compile with e.g. make build GOOS=linux GOARCH=arm64.
+GOOS   ?= $(shell uname -s | tr '[:upper:]' '[:lower:]')
+GOARCH ?= $(shell uname -m | sed -e 's/^x86_64$$/amd64/' -e 's/^aarch64$$/arm64/')
+
 .PHONY: help build test test-go test-disk-guard test-upgrade-config test-install-plexd vet lint tidy fmt run clean
 
 help: ## Print this help
@@ -30,12 +61,13 @@ help: ## Print this help
 		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-16s\033[0m %s\n",$$1,$$2}'
 
 build: ## Build the ogrm binary into bin/
-	go build -ldflags "$(LDFLAGS)" -o $(BIN) .
+	$(GO_RUN) env CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) \
+		go build -ldflags "$(LDFLAGS)" -o $(BIN) .
 
 test: test-go test-disk-guard test-upgrade-config test-install-plexd ## Run every unit test (Go, the disk guard, the upgrade config, the plexd installer)
 
 test-go: ## Run the Go unit tests
-	go test ./...
+	$(GO_RUN) go test ./...
 
 test-disk-guard: ## Exercise the disk guard install.sh generates (no root, no Docker)
 	./hack/test-disk-guard.sh
@@ -47,16 +79,16 @@ test-install-plexd: ## Exercise the plexd installer the instances run (no root, 
 	./hack/test-install-plexd.sh
 
 vet: ## Run go vet
-	go vet ./...
+	$(GO_RUN) go vet ./...
 
 lint: ## Run golangci-lint over the module (requires golangci-lint >= 1.26 toolchain)
 	golangci-lint run ./...
 
 tidy: ## Tidy go.mod and go.sum
-	go mod tidy
+	$(GO_RUN) go mod tidy
 
 fmt: ## Format the Go sources
-	gofmt -w .
+	$(GO_RUN) gofmt -w .
 
 run: build ## Build and run, e.g. make run ARGS="create -name acme -count 2"
 	$(BIN) $(ARGS)
