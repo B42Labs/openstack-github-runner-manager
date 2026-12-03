@@ -53,6 +53,10 @@ Each instance receives cloud-init user-data that, in order:
 4. reboots, so the upgraded kernel is active and the runner service comes up
    clean.
 
+Every file the user-data writes is gzipped and base64-encoded (cloud-init's
+`gz+b64`): nova accepts at most 65535 bytes of base64 user-data, which
+`install.sh` alone would exceed otherwise.
+
 The instances are attached to the private network only and reach GitHub and
 the package mirrors *outbound* through the router's gateway. They get **no
 floating IP** and accept no inbound connections — which is all a self-hosted

@@ -15,12 +15,14 @@
 //  4. reboots the instance so the upgraded kernel and the freshly installed
 //     runner service come up clean (power_state).
 //
-// The script and env file are base64-encoded into the document so neither
-// the shell quoting in install.sh nor any token character can collide with
-// YAML syntax.
+// Both files are gzipped and base64-encoded into the document, so neither the
+// shell quoting in install.sh nor any token character can collide with YAML
+// syntax.
 package cloudinit
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"fmt"
 	"strconv"
@@ -81,9 +83,6 @@ func Render(p Params) ([]byte, error) {
 		}
 	}
 
-	scriptB64 := base64.StdEncoding.EncodeToString(p.InstallScript)
-	envB64 := base64.StdEncoding.EncodeToString([]byte(renderEnv(p)))
-
 	var b strings.Builder
 	b.WriteString("#cloud-config\n")
 	// Refresh and upgrade every package before anything else runs. cloud-init
@@ -92,8 +91,8 @@ func Render(p Params) ([]byte, error) {
 	b.WriteString("package_update: true\n")
 	b.WriteString("package_upgrade: true\n")
 	b.WriteString("write_files:\n")
-	writeFile(&b, scriptPath, "0755", scriptB64)
-	writeFile(&b, envPath, "0600", envB64)
+	writeFile(&b, scriptPath, "0755", p.InstallScript)
+	writeFile(&b, envPath, "0600", []byte(renderEnv(p)))
 	// Source the env file and run the installer. Splitting the env into its
 	// own file keeps secrets out of the (process-listed) runcmd line and
 	// dodges any shell-quoting hazard in the inline command.
@@ -132,13 +131,31 @@ func renderEnv(p Params) string {
 	return b.String()
 }
 
-// writeFile appends a single base64-encoded write_files entry.
-func writeFile(b *strings.Builder, path, perms, contentB64 string) {
+// writeFile appends a single gzipped, base64-encoded write_files entry.
+//
+// DECISION: the content is gzipped before it is base64-encoded. The
+// alternative, base64 alone, is what this renderer did before, but nova caps
+// the user-data it accepts at 65535 bytes of base64, and the client encodes the
+// whole document once more: install.sh alone, base64-encoded twice, comes to
+// about 74 KB. Gzipped, the whole document comes to about 27 KB. cloud-init has
+// decoded gz+b64 in write_files since its early releases.
+func writeFile(b *strings.Builder, path, perms string, content []byte) {
 	fmt.Fprintf(b, "  - path: %s\n", path)
 	b.WriteString("    owner: root:root\n")
 	fmt.Fprintf(b, "    permissions: '%s'\n", perms)
-	b.WriteString("    encoding: b64\n")
-	fmt.Fprintf(b, "    content: %s\n", contentB64)
+	b.WriteString("    encoding: gz+b64\n")
+	fmt.Fprintf(b, "    content: %s\n", gzipB64(content))
+}
+
+// gzipB64 gzips content and base64-encodes the result. The gzip header carries
+// no name and no time, so the same content always renders the same document.
+func gzipB64(content []byte) string {
+	var buf bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	// Writes to a bytes.Buffer do not fail, so neither does the gzip stream.
+	_, _ = zw.Write(content)
+	_ = zw.Close()
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
 // shellSingleQuote wraps s in single quotes, escaping any single quote using
