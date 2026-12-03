@@ -72,11 +72,12 @@ func TestUnnumberedResourceCarriesNoIndexTag(t *testing.T) {
 // registered after its instance is gone.
 func TestServerCreateBodyCarriesTheRepoThroughTheKeypairWrapper(t *testing.T) {
 	const repo = "https://github.com/acme/example"
+	const project = "019a0816-0000-7000-8000-000000000001"
 	base := servers.CreateOpts{
 		Name:      "ogrm-acme-004",
 		FlavorRef: "flavor-id",
 		Networks:  []servers.Network{{UUID: "net-id"}},
-		Metadata:  serverMetadata(repo, "kind,large"),
+		Metadata:  serverMetadata(repo, "kind,large", project),
 	}
 	withKey := keypairs.CreateOptsExt{CreateOptsBuilder: base, KeyName: "ogrm-acme-key"}
 
@@ -98,7 +99,13 @@ func TestServerCreateBodyCarriesTheRepoThroughTheKeypairWrapper(t *testing.T) {
 	if md[labels.KeyLabels] != "kind,large" {
 		t.Errorf("metadata[%q] = %v; want the runner labels", labels.KeyLabels, md[labels.KeyLabels])
 	}
-	if serverMetadata("", "") != nil {
+	if md[labels.KeyPlexd] != project {
+		t.Errorf("metadata[%q] = %v; want the plexd project", labels.KeyPlexd, md[labels.KeyPlexd])
+	}
+	if _, ok := serverMetadata(repo, "", "")[labels.KeyPlexd]; ok {
+		t.Errorf("an instance without plexd must record no %q", labels.KeyPlexd)
+	}
+	if serverMetadata("", "", "") != nil {
 		t.Error("nothing to record must yield no metadata at all")
 	}
 }

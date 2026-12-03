@@ -279,7 +279,8 @@ func (m *Manager) createInstances(ctx context.Context, plan ReconcilePlan, spec 
 			// The repository and the runner labels ride along as metadata
 			// instead: neither fits the tag limit. `delete` reads the repository
 			// back to deregister the runner, `update` reads both to rebuild it.
-			Metadata: serverMetadata(spec.RepoURL, spec.Labels),
+			// The plexd Project tells both which plexsphere Node goes stale.
+			Metadata: serverMetadata(spec.RepoURL, spec.Labels, spec.PlexdProject),
 			BlockDevice: []servers.BlockDevice{{
 				BootIndex:           0,
 				UUID:                volID,
@@ -299,15 +300,19 @@ func (m *Manager) createInstances(ctx context.Context, plan ReconcilePlan, spec 
 }
 
 // serverMetadata renders the server metadata that records where an instance's
-// runner registers and which extra labels it carries. An unknown value records
-// nothing: an empty value would read back the same as no value at all.
-func serverMetadata(repoURL, runnerLabels string) map[string]string {
+// runner registers, which extra labels it carries, and which plexsphere Project
+// its plexd enrolled into. An unknown value records nothing: an empty value
+// would read back the same as no value at all.
+func serverMetadata(repoURL, runnerLabels, plexdProject string) map[string]string {
 	md := map[string]string{}
 	if repoURL != "" {
 		md[labels.KeyRepo] = repoURL
 	}
 	if runnerLabels != "" {
 		md[labels.KeyLabels] = runnerLabels
+	}
+	if plexdProject != "" {
+		md[labels.KeyPlexd] = plexdProject
 	}
 	if len(md) == 0 {
 		return nil

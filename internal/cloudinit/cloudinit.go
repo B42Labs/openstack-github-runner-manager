@@ -10,13 +10,15 @@
 //  1. updates and upgrades every apt package (package_update / package_upgrade),
 //  2. writes the embedded install.sh and a root-only env file holding the
 //     repository URL, the registration token, the runner name, and the disk
-//     guard settings,
-//  3. runs install.sh with those values exported (runcmd), and
+//     guard settings, and, when plexd is wanted, install-plexd.sh, its env
+//     file, the bootstrap token, and the control plane's CA,
+//  3. runs install-plexd.sh, when plexd is wanted, and then install.sh with
+//     their values exported (runcmd), and
 //  4. reboots the instance so the upgraded kernel and the freshly installed
 //     runner service come up clean (power_state).
 //
-// Both files are gzipped and base64-encoded into the document, so neither the
-// shell quoting in install.sh nor any token character can collide with YAML
+// Every file is gzipped and base64-encoded into the document, so neither the
+// shell quoting in the scripts nor any token character can collide with YAML
 // syntax.
 package cloudinit
 
@@ -54,6 +56,10 @@ type Params struct {
 	DiskGuard          bool
 	DiskGuardThreshold int
 	DiskGuardInterval  time.Duration
+
+	// Plexd, when set, installs the plexd agent ahead of the runner and enrols
+	// the instance as a Node of a plexsphere Project. Nil installs none.
+	Plexd *Plexd
 }
 
 // Render returns the user-data document for one instance. It returns an
@@ -82,6 +88,11 @@ func Render(p Params) ([]byte, error) {
 			return nil, fmt.Errorf("cloudinit: disk guard interval %s is too short (must be >= 1m)", p.DiskGuardInterval)
 		}
 	}
+	if p.Plexd != nil {
+		if err := checkPlexd(p.Plexd); err != nil {
+			return nil, err
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString("#cloud-config\n")
@@ -93,11 +104,29 @@ func Render(p Params) ([]byte, error) {
 	b.WriteString("write_files:\n")
 	writeFile(&b, scriptPath, "0755", p.InstallScript)
 	writeFile(&b, envPath, "0600", []byte(renderEnv(p)))
-	// Source the env file and run the installer. Splitting the env into its
+	if p.Plexd != nil {
+		writeFile(&b, plexdScriptPath, "0755", plexdInstallScript)
+		writeFile(&b, plexdEnvPath, "0600", []byte(renderPlexdEnv(p.Plexd, p.RunnerName)))
+		writeFile(&b, plexdTokenPath, "0600", []byte(strings.TrimSpace(p.Plexd.Token)+"\n"))
+		if len(p.Plexd.CABundle) > 0 {
+			writeFile(&b, plexdCAPath, "0644", p.Plexd.CABundle)
+		}
+	}
+	// Source each env file and run its installer. Splitting the env into its
 	// own file keeps secrets out of the (process-listed) runcmd line and
-	// dodges any shell-quoting hazard in the inline command.
+	// dodges any shell-quoting hazard in the inline command. cloud-init runs
+	// every runcmd entry even when an earlier one fails.
+	//
+	// DECISION: plexd goes in first. The alternative, after install.sh, would
+	// let the runner come up a few minutes sooner, but install.sh is the long
+	// and fragile part of the build: with plexd first the instance can be
+	// reached while the runner is being installed, and when its install fails,
+	// which is when an operator needs to look at it.
 	b.WriteString("runcmd:\n")
-	b.WriteString(fmt.Sprintf("  - [ bash, -c, \"set -a && . %s && set +a && bash %s\" ]\n", envPath, scriptPath))
+	if p.Plexd != nil {
+		writeRunCmd(&b, plexdEnvPath, plexdScriptPath)
+	}
+	writeRunCmd(&b, envPath, scriptPath)
 	// Reboot once the installer has registered the runner service so the
 	// upgraded kernel is active and the systemd unit comes up on a clean boot.
 	b.WriteString("power_state:\n")
@@ -131,14 +160,20 @@ func renderEnv(p Params) string {
 	return b.String()
 }
 
+// writeRunCmd appends the runcmd entry that sources envFile and runs script.
+func writeRunCmd(b *strings.Builder, envFile, script string) {
+	fmt.Fprintf(b, "  - [ bash, -c, \"set -a && . %s && set +a && bash %s\" ]\n", envFile, script)
+}
+
 // writeFile appends a single gzipped, base64-encoded write_files entry.
 //
 // DECISION: the content is gzipped before it is base64-encoded. The
 // alternative, base64 alone, is what this renderer did before, but nova caps
 // the user-data it accepts at 65535 bytes of base64, and the client encodes the
 // whole document once more: install.sh alone, base64-encoded twice, comes to
-// about 74 KB. Gzipped, the whole document comes to about 27 KB. cloud-init has
-// decoded gz+b64 in write_files since its early releases.
+// about 74 KB. Gzipped, the whole document with plexd and a CA bundle comes to
+// about 34 KB. cloud-init has decoded gz+b64 in write_files since its early
+// releases.
 func writeFile(b *strings.Builder, path, perms string, content []byte) {
 	fmt.Fprintf(b, "  - path: %s\n", path)
 	b.WriteString("    owner: root:root\n")

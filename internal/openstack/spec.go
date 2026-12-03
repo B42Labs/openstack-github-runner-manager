@@ -31,6 +31,10 @@ type Spec struct {
 	// with, recorded in their server metadata so `update` can carry it over.
 	Labels string
 
+	// PlexdProject is the plexsphere Project the new instances' plexd agents
+	// enrol into, recorded in their server metadata; empty without plexd.
+	PlexdProject string
+
 	// KeyOutPath is where the generated private key is written.
 	KeyOutPath string
 
@@ -88,6 +92,11 @@ type ServerRef struct {
 	// read back from its server metadata; empty when none were given or the
 	// instance predates recording them.
 	Labels string
+
+	// PlexdProject is the plexsphere Project the instance's plexd agent
+	// enrolled into, read back from its server metadata; empty for an
+	// instance built without plexd.
+	PlexdProject string
 
 	// Flavor and AvailabilityZone describe how the instance is running, as nova
 	// reports them, so a rebuild can keep the same shape. Flavor is the name.

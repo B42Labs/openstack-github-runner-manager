@@ -133,6 +133,10 @@ type Config struct {
 	// filesystem. It is the safety net for jobs that never ran their
 	// completed hook, and for a disk filling during one long job.
 	DiskGuardInterval time.Duration
+
+	// Plexd, when set, installs the plexd agent on every new instance and
+	// enrols it as a Node of a plexsphere Project. Nil installs none.
+	Plexd *Plexd
 }
 
 // ApplyDefaults fills any unset field with its default. It is idempotent and
@@ -170,6 +174,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.DiskGuardInterval == 0 {
 		c.DiskGuardInterval = DefaultDiskGuardInterval
+	}
+	if c.Plexd != nil {
+		c.Plexd.ApplyDefaults()
 	}
 }
 
@@ -238,6 +245,11 @@ func (c *Config) Validate() error {
 		}
 		if c.DiskGuardInterval < minDiskGuardInterval {
 			return fmt.Errorf("disk guard interval %s is too short (must be >= %s)", c.DiskGuardInterval, minDiskGuardInterval)
+		}
+	}
+	if c.Plexd != nil {
+		if err := c.Plexd.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil

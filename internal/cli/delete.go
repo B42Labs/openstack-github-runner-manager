@@ -185,6 +185,7 @@ func deleteWith(ctx context.Context, f *deleteFlags, names naming.Scheme, mgr de
 		return fmt.Errorf("delete of %s did not fully complete: %w", f.name, err)
 	}
 	fmt.Fprintf(env.Stdout, "\nDeleted deployment %q.\n", f.name)
+	printPlexdLeftovers(env.Stdout, fleet.Servers)
 	return nil
 }
 
@@ -252,6 +253,7 @@ func deleteInstancesWith(ctx context.Context, f *deleteFlags, names naming.Schem
 		return fmt.Errorf("delete of %s did not fully complete: %w", joinServerNames(names, f.only), err)
 	}
 	fmt.Fprintf(env.Stdout, "\nDeleted %s; the rest of deployment %q stays.\n", joinServerNames(names, f.only), f.name)
+	printPlexdLeftovers(env.Stdout, plan.InstancesToDelete)
 	fmt.Fprintf(env.Stdout, "The gap is filled again by the next `create -name %s` whose -count covers it; `update -name %s -only %s` rebuilds it right away.\n", f.name, f.name, joinCounters(f.only))
 	return nil
 }

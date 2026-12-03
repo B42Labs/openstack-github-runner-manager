@@ -319,6 +319,7 @@ func serverRef(s servers.Server) ServerRef {
 		ID: s.ID, Name: s.Name, Status: s.Status,
 		RepoURL:          s.Metadata[labels.KeyRepo],
 		Labels:           s.Metadata[labels.KeyLabels],
+		PlexdProject:     s.Metadata[labels.KeyPlexd],
 		Flavor:           flavorName(s),
 		AvailabilityZone: s.AvailabilityZone,
 	}

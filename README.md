@@ -46,11 +46,14 @@ Each instance receives cloud-init user-data that, in order:
 2. writes the embedded `install.sh` plus a root-only env file holding the
    repository URL, that instance's registration token, the runner name, and the
    disk guard settings,
-3. runs `install.sh`, which installs the [runner toolbox](#what-is-preinstalled),
+3. with `-plexd-api` only, installs plexd and enrols the instance into a
+   plexsphere Project, so it can be
+   [reached through plexd](#reaching-the-instances-through-plexd),
+4. runs `install.sh`, which installs the [runner toolbox](#what-is-preinstalled),
    turns [unattended upgrades off](#package-upgrades-on-the-instances),
    registers the GitHub Actions runner as a systemd service, and installs the
    [disk guard](#keeping-the-disk-from-filling-up),
-4. reboots, so the upgraded kernel is active and the runner service comes up
+5. reboots, so the upgraded kernel is active and the runner service comes up
    clean.
 
 Every file the user-data writes is gzipped and base64-encoded (cloud-init's
@@ -62,7 +65,8 @@ the package mirrors *outbound* through the router's gateway. They get **no
 floating IP** and accept no inbound connections — which is all a self-hosted
 runner needs, since it registers with and long-polls GitHub from the inside.
 For debugging, reach an instance over the tenant network (e.g. a jump host)
-using its private IP and the generated key.
+using its private IP and the generated key, or
+[through plexd](#reaching-the-instances-through-plexd).
 
 ## What is preinstalled
 
@@ -344,6 +348,148 @@ them back on there.
 Instances built before this change keep unattended upgrades until they are
 rebuilt.
 
+## Reaching the instances through plexd
+
+The instances have a private IP only, so without more the way onto one is a
+jump host on the tenant network. With `-plexd-api`, `create` and `update`
+install [plexd](https://github.com/plexsphere/plexd) on every instance they
+build and enrol it as a Node of a plexsphere Project. The instance is then
+reachable through the plexsphere control plane — `plexctl ssh`, or the
+console's terminal — with no floating IP, no inbound rule, and no jump host:
+plexd connects out to the control plane, and a session runs over that
+connection.
+
+cloud-init runs the embedded `install-plexd.sh` ahead of `install.sh`, so an
+instance can be reached while its runner is still being installed, and also
+when that install fails. The script follows the cloud-init document
+plexsphere's provisioning broker renders for the machines it provisions:
+
+1. it adds the control plane's CA to the system trust store, when
+   `-plexd-ca-file` gave one,
+2. downloads plexd for the instance's architecture from the control plane's
+   mirror (`<plexd-api>/downloads/plexd`) and installs it only when it matches
+   the published checksum,
+3. installs plexd's own systemd unit and starts it. The unit registers the
+   instance with the bootstrap token in the background, and empties the token
+   file once the token is spent. It is enabled, so plexd runs again after the
+   reboot that ends cloud-init.
+
+Unlike the broker's document, the script does not run `plexd join` itself:
+join does not return while the token is over its rate limit, and the runner's
+install would wait behind it.
+
+Each instance adopts a Resource of its own in the Project. Its handle, which is
+also the Node's name, is the instance name followed by the first eight
+characters of its nova server id: `ogrm-acme-001-3f2a9c1b`. The suffix is
+needed because plexsphere binds one Node to one Resource and `update` rebuilds
+an instance under the same name: a handle of the name alone would resolve to
+the Resource of the previous build, whose Node still exists, and plexsphere
+would refuse the registration. `create` and `update` print the handle of every
+instance they build.
+
+### A permanent bootstrap token
+
+One token serves the whole fleet, every later scale-up, and every rebuild, so
+it must never run out: issue it under a bootstrap token policy without a
+redemption limit and without a maximum lifetime, and without an expiry. The
+policy needs `manage` on the Project, the token `deploy`:
+
+```shell
+plexctl bootstrap-token policy create --project <project-uuid>   --name ogrm-runners   --max-redemptions unlimited --max-lifetime unlimited   --rate-limit 20/1h
+plexctl bootstrap-token issue --project <project-uuid>   --kind node --env-prefix lab --policy ogrm-runners --never-expires   --description "ogrm runner fleet acme"
+```
+
+The rate limit bounds what a leaked token can enrol before it is revoked (see
+the [security note](#security-note-tokens-in-user-data)); keep it above the
+number of instances one run builds. A registration over the limit is not lost:
+plexd waits in the background until the window has room and registers then,
+while the runner installs and comes up regardless. The command shows the
+`psb_…` plaintext once; keep it in a file only you can read:
+
+```shell
+(umask 077 && cat > ~/.ogrm-plexd-token)   # paste the token, then Ctrl-D
+```
+
+### Usage
+
+```shell
+bin/ogrm create -name acme -count 2   -plexd-api https://plexsphere.example.org   -plexd-project <project-uuid>   -plexd-token-file ~/.ogrm-plexd-token
+```
+
+| Flag                  | Default                         | Meaning                                    |
+| --------------------- | ------------------------------- | ------------------------------------------ |
+| `-plexd-api`          | *(none: no plexd)*              | base URL of the plexsphere control plane (`https`); turns plexd on |
+| `-plexd-project`      | *(required with `-plexd-api`)*  | UUID of the Project the instances enrol into |
+| `-plexd-token-file`   | `$OGRM_PLEXD_TOKEN`             | file holding the bootstrap token           |
+| `-plexd-ca-file`      | *(public roots only)*           | PEM file with the CA the control plane's certificate chains to |
+| `-plexd-download-url` | `<plexd-api>/downloads/plexd`   | where the instances download plexd from    |
+
+The token is read from the file, or from `OGRM_PLEXD_TOKEN` without one, never
+from the command line, and ogrm never prints it. Every value is checked before
+the first cloud call: both URLs `https`, the Project a UUID, the token one plexd
+accepts, and the CA file certificates only (no private key), at most 16 KiB.
+A plexd flag without `-plexd-api` is an error rather than ignored.
+
+The plexd flags apply to the instances a run builds, like the disk guard flags.
+`update` cannot read them back from an instance, since the token and the CA are
+recorded nowhere, so pass them to every `update` that should keep plexd. When
+an instance it rebuilds was enrolled and `-plexd-api` is missing, the plan says
+so before anything happens:
+
+```
+  ! ogrm-acme-001 enrolled with plexd (project 019a0816-…); without -plexd-api its rebuild does not
+```
+
+### Logging in
+
+```shell
+plexctl node list --project <project-uuid>    # NAME ogrm-acme-001-3f2a9c1b, its RESOURCE_ID, REACHABILITY
+plexctl ssh --project <project-uuid> --resource-id <resource-id> --login-user ubuntu
+```
+
+The console's Project page lists the same Nodes and opens a terminal on them.
+On the instance, the `[ogrm-plexd]` lines in `/var/log/cloud-init-output.log`
+trace the install; `journalctl -u plexd` shows the registration, as a
+`registered` line with the `node_id` and `mesh_ip`, or the wait on the rate
+limit.
+
+### Nodes left behind
+
+ogrm holds no plexsphere credentials, so it never removes a Node. Every
+instance that goes away — `delete`, a scale-down, an `ERROR` instance `create`
+replaces, every instance `update` rebuilds — leaves its Node enrolled and
+unreachable. Instances record their Project in the `ogrm:plexd-project`
+[metadata](#labels), so these commands print the handles of the Nodes they
+leave behind. Remove each one together with the Resource it adopted:
+
+```shell
+plexctl node list --project <project-uuid>
+plexctl resource delete <resource-id> --yes
+```
+
+### In the plexsphere lab
+
+The lab's control plane sits behind the lab's private CA, under a nip.io host
+name. Fetch the CA, compare its fingerprint with the one the lab's bootstrap
+printed, and pass it along; plexctl on your own machine needs it too:
+
+```shell
+curl -fsSLo lab-ca.crt http://ca.<ip-dashed>.nip.io/lab-ca.crt
+openssl x509 -in lab-ca.crt -noout -fingerprint -sha256
+SSL_CERT_FILE=lab-ca.crt plexctl login --server https://plexsphere.<ip-dashed>.nip.io --domain lab
+# ... the policy and the token as above, each plexctl call with SSL_CERT_FILE=lab-ca.crt ...
+
+bin/ogrm create -name lab -count 1   -plexd-api https://plexsphere.<ip-dashed>.nip.io   -plexd-project <project-uuid>   -plexd-ca-file lab-ca.crt   -plexd-token-file ~/.ogrm-plexd-token
+
+SSL_CERT_FILE=lab-ca.crt plexctl node list --project <project-uuid>
+```
+
+A Project of its own keeps the runners' Nodes and their token apart from the
+lab's other machines: `plexctl project create --slug ogrm-runners
+--display-name "ogrm runners" --sub-range-cidr <free /24 in 10.64.0.0/16>`. The
+instances need outbound TCP 443 to the lab's address, which the router's
+gateway gives them.
+
 ## Naming scheme
 
 Every resource shares the prefix `ogrm-<name>-`, which together with the
@@ -394,17 +540,19 @@ through whatever its API offers.
 Nova keypairs support neither tags nor metadata, so a keypair stays identified
 by its name alone.
 
-Instances carry two more entries as Nova server metadata rather than tags,
-because either value easily overflows the 60-character tag limit:
+Instances carry up to three more entries as Nova server metadata rather than
+tags, because each value easily overflows the 60-character tag limit:
 
-| Metadata      | Value                                                     |
-| ------------- | --------------------------------------------------------- |
-| `ogrm:repo`   | the GitHub URL the instance's runner registered against   |
-| `ogrm:labels` | the extra runner labels it was created with (`-labels`), if any |
+| Metadata             | Value                                                     |
+| -------------------- | --------------------------------------------------------- |
+| `ogrm:repo`          | the GitHub URL the instance's runner registered against   |
+| `ogrm:labels`        | the extra runner labels it was created with (`-labels`), if any |
+| `ogrm:plexd-project` | the plexsphere Project its plexd enrolled into (`-plexd-project`), if any |
 
 The repository is what lets `delete` [deregister the runners](#delete) without
 being told where they live; both are what lets [`update`](#update) rebuild an
-instance as it was. Instances created by an older `ogrm` have neither; pass
+instance as it was. The plexd Project is what lets `delete`, `create`, and
+`update` name the [plexd Nodes they leave behind](#nodes-left-behind). Instances created by an older `ogrm` have neither; pass
 `-repo` to `delete` for those, and `-labels` to `update` if they had any.
 
 Instances and volumes get their labels in the create call itself. Networks,
@@ -531,6 +679,7 @@ Key flags (`create -h` for the full list):
 | `-no-disk-guard`      | `false`              | do not install the [disk guard](#keeping-the-disk-from-filling-up) on the new instances |
 | `-disk-guard-threshold` | `80`               | percent used at which the guard also discards image and tool caches |
 | `-disk-guard-interval`  | `15m`              | how often the guard's timer re-checks (the per-job hooks run regardless) |
+| `-plexd-api`, `-plexd-project`, `-plexd-token-file`, `-plexd-ca-file`, `-plexd-download-url` | *(no plexd)* | install plexd on the new instances, see [Reaching the instances through plexd](#reaching-the-instances-through-plexd) |
 | `-availability-zone`  | *(cloud default)*    | AZ for volumes and instances               |
 | `-cloud`              | `OS_CLOUD`, else `openstack` | `clouds.yaml` entry to use          |
 | `-connect-timeout`    | `10s`                | per-attempt timeout for connecting to OpenStack |
@@ -617,7 +766,10 @@ each instance had them; a property that can be read from neither the instance
 nor a flag — an instance created before ogrm recorded its labels, or a
 counter in `-only` whose instance is gone — falls back to `create`'s default.
 The disk guard settings are not read back from an instance and follow the
-`-disk-guard-*` flags, on by default as for `create`. The command prints the
+`-disk-guard-*` flags, on by default as for `create`. The plexd settings follow
+the `-plexd-*` flags the same way, off without them; the plan warns about every
+instance that was enrolled with plexd and whose rebuild will not be (see
+[Reaching the instances through plexd](#reaching-the-instances-through-plexd)). The command prints the
 plan — which instances, in which order, and the exact shape each one is
 rebuilt with — and asks for confirmation before it starts (skip with `-yes`).
 
@@ -647,6 +799,7 @@ and router to exist; a deployment missing one of them is repaired with
 | `-ready-timeout`  | `30m`                         | how long to wait for a rebuilt runner to come online (`0` = do not wait) |
 | `-image`, `-flavor`, `-volume-size`, `-volume-type`, `-labels`, `-availability-zone` | *(kept from each instance)* | override that one property on every rebuilt instance |
 | `-disk-guard-*`, `-no-disk-guard` | *(as for `create`)*  | disk guard settings for the rebuilt instances |
+| `-plexd-*`        | *(no plexd)*                  | install plexd on the rebuilt instances, as for `create` |
 | `-prefix`         | `ogrm`                        | leading token the resources were created with |
 | `-cloud`          | `OS_CLOUD`, else `openstack`  | `clouds.yaml` entry to use                 |
 | `-yes`            | `false`                       | skip the confirmation prompt               |
@@ -731,8 +884,22 @@ user-data (in a root-only env file). User-data is readable from inside the
 instance via the metadata service, so treat the token as exposed to anything
 running on that VM. This is acceptable in practice because GitHub registration
 tokens are single-use and expire within roughly an hour — they are spent during
-`install.sh` and useless afterwards. Do **not** repurpose this tool to inject
-long-lived secrets the same way.
+`install.sh` and useless afterwards. Apart from the plexd token below, do
+**not** repurpose this tool to inject long-lived secrets the same way.
+
+The plexd bootstrap token is that exception, deliberately: it is long-lived and
+shared by the whole fleet. It sits in every enrolled instance's user-data
+(gzipped, in a root-only file plexd empties once the token is spent), and
+the user-data stays readable from the metadata service for as long as the
+instance lives — by every process on it, every workflow job included, no root
+needed. Whoever can run a job on these runners can therefore read the token and
+enrol machines of their own into the Project until the token is revoked. Use
+plexd only on runners that run trusted code (no pull requests from forks), give
+the fleet a Project of its own, keep the policy's rate limit, and revoke the
+token when it is no longer needed
+(`plexctl bootstrap-token revoke --project <project-uuid> --token-id <token-uuid>`).
+A revoked token leaves the Nodes it enrolled enrolled; only new registrations
+are refused.
 
 The generated SSH private key is written to `ogrm-acme-key.pem` with `0600`
 permissions and is git-ignored. Keep it safe; OpenStack returns the private key
@@ -769,8 +936,16 @@ The two package-management files `install.sh` writes have a test of their own
 the needrestart snippet the way needrestart's own configuration loads it,
 checks that the runner service is never selected for a restart while `docker`
 keeps its stock exemption and other services do not gain one, and parses the
-apt file with `apt-config` where the machine has it. It needs `perl`. Both
-tests run as part of `make test`:
+apt file with `apt-config` where the machine has it. It needs `perl`.
+
+`install-plexd.sh` has one too (`hack/test-install-plexd.sh`). It runs the real
+script against a throw-away directory with `curl`, `uname`,
+`update-ca-certificates`, and `systemctl` stubbed out and a stand-in plexd
+release, and checks the Resource handle it derives from the instance id, the
+environment it leaves for plexd's unit to register with, that a binary failing
+its checksum never lands, and that it never registers in the foreground, where
+a rate-limited token would hold up the runner's install. It needs neither root
+nor network. All three tests run as part of `make test`:
 
 ```shell
 make test

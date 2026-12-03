@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -56,6 +57,7 @@ type createFlags struct {
 	diskGuardThreshold int
 	diskGuardInterval  time.Duration
 
+	plexd   plexdSettings
 	connect connectSettings
 }
 
@@ -87,6 +89,7 @@ func parseCreateFlags(args []string, out io.Writer) (*createFlags, error) {
 	fs.IntVar(&f.diskGuardThreshold, "disk-guard-threshold", config.DefaultDiskGuardThreshold, "filesystem usage in percent at or above which the disk guard also discards image and tool caches")
 	fs.DurationVar(&f.diskGuardInterval, "disk-guard-interval", config.DefaultDiskGuardInterval, "how often the disk guard's timer re-checks the filesystem (the per-job hooks run regardless)")
 	fs.BoolVar(&f.assumeYes, "yes", false, "do not prompt for confirmation before changing resources")
+	bindPlexdFlags(fs, &f.plexd)
 	bindConnectFlags(fs, &f.connect)
 
 	if err := fs.Parse(args); err != nil {
@@ -121,6 +124,9 @@ func runCreate(args []string, env *Env) error {
 	// touching the cloud. The repository URL and tokens are resolved later,
 	// against the reconcile delta, so they are not part of this check.
 	cfg := configFromFlags(f)
+	if cfg.Plexd, err = f.plexd.resolve(os.Getenv, os.ReadFile); err != nil {
+		return err
+	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -224,6 +230,7 @@ func createWith(ctx context.Context, f *createFlags, cfg config.Config, names na
 				DiskGuard:          cfg.DiskGuard,
 				DiskGuardThreshold: cfg.DiskGuardThreshold,
 				DiskGuardInterval:  cfg.DiskGuardInterval,
+				Plexd:              cloudInitPlexd(cfg.Plexd),
 			})
 			if err != nil {
 				return fmt.Errorf("render user-data for %s: %w", names.Server(idx), err)
@@ -244,6 +251,7 @@ func createWith(ctx context.Context, f *createFlags, cfg config.Config, names na
 		AvailabilityZone:           cfg.AvailabilityZone,
 		RepoURL:                    repo,
 		Labels:                     cfg.Labels,
+		PlexdProject:               plexdProject(cfg.Plexd),
 		KeyOutPath:                 cfg.KeyOutPath,
 		DeleteVolumesOnTermination: cfg.DeleteVolumesOnTermination,
 		UserData:                   userData,
@@ -255,7 +263,7 @@ func createWith(ctx context.Context, f *createFlags, cfg config.Config, names na
 		return fmt.Errorf("reconcile failed; run `delete -name %s` to clean up partial resources: %w", f.name, recErr)
 	}
 
-	printReconcileSummary(env.Stdout, f.name, plan, fleet)
+	printReconcileSummary(env.Stdout, f.name, cfg, plan, fleet)
 	return nil
 }
 
@@ -275,6 +283,7 @@ func printReconcilePlan(out io.Writer, names naming.Scheme, cfg config.Config, p
 		fmt.Fprintf(out, "  Add          : %s\n", joinServerNames(names, plan.InstancesToCreate))
 		fmt.Fprintf(out, "                 (flavor %s, boot volume %d GiB type %s from image %q)\n", cfg.Flavor, cfg.VolumeSize, cfg.VolumeType, cfg.Image)
 		fmt.Fprintf(out, "                 (disk guard %s)\n", diskGuardSummary(cfg))
+		fmt.Fprintf(out, "                 (plexd %s)\n", plexdSummary(cfg.Plexd))
 	} else {
 		fmt.Fprintln(out, "  Add          : none")
 	}
@@ -309,7 +318,7 @@ func reuseWarnings(cfg config.Config, plan openstack.ReconcilePlan) []string {
 		warnings = append(warnings, fmt.Sprintf("router already exists; -external %s is ignored (its gateway is fixed at creation)", cfg.ExternalNet))
 	}
 	if !plan.NeedNetwork && len(plan.InstancesToCreate) > 0 {
-		warnings = append(warnings, "-flavor/-image/-volume-*/-disk-guard-* apply only to the new instances; existing instances are left unchanged")
+		warnings = append(warnings, "-flavor/-image/-volume-*/-disk-guard-*/-plexd-* apply only to the new instances; existing instances are left unchanged")
 	}
 	return warnings
 }
@@ -328,24 +337,30 @@ func diskGuardSummary(cfg config.Config) string {
 // printReconcileSummary closes out a successful reconcile: it reports the new
 // instances and, when instances were removed, reminds the operator that the
 // corresponding GitHub runners are still registered (now offline): only
-// `delete` deregisters runners, a scale-down does not.
-func printReconcileSummary(out io.Writer, name string, plan openstack.ReconcilePlan, fleet *openstack.Fleet) {
+// `delete` deregisters runners, a scale-down does not. The same holds for the
+// plexd Nodes of removed instances, which ogrm never removes.
+func printReconcileSummary(out io.Writer, name string, cfg config.Config, plan openstack.ReconcilePlan, fleet *openstack.Fleet) {
 	if len(plan.InstancesToCreate) > 0 {
 		fmt.Fprintf(out, "\nAdded %d instance(s); cloud-init will upgrade packages, run install.sh, and reboot.\n", len(plan.InstancesToCreate))
 		fmt.Fprintln(out, "The runners register with GitHub outbound through the router; they have a private IP only and get no floating IP.")
 		if fleet != nil && fleet.KeyPath != "" {
 			fmt.Fprintf(out, "For debugging, SSH from a host on the tenant network: ssh -i %s ubuntu@<private-ip>\n", fleet.KeyPath)
 		}
+		if fleet != nil {
+			printPlexdAccess(out, cfg.Plexd, fleet.Servers)
+		}
 	}
 	if len(plan.InstancesToReplace) > 0 {
 		fmt.Fprintf(out, "\nReplaced %d instance(s) found in ERROR: %s\n", len(plan.InstancesToReplace), joinRefNames(plan.InstancesToReplace))
 		fmt.Fprintln(out, "Each was deleted with its boot volume and rebuilt from a fresh volume. The replaced GitHub runners")
 		fmt.Fprintln(out, "are still registered (now offline); remove them under Settings -> Actions -> Runners.")
+		printPlexdLeftovers(out, plan.InstancesToReplace)
 	}
 	if len(plan.InstancesToDelete) > 0 {
 		fmt.Fprintf(out, "\nRemoved %d instance(s): %s\n", len(plan.InstancesToDelete), joinRefNames(plan.InstancesToDelete))
 		fmt.Fprintln(out, "Note: their GitHub runners are still registered (now offline); a scale-down does not deregister them.")
 		fmt.Fprintln(out, "Remove them under Settings -> Actions -> Runners in GitHub, or let `delete` sweep them with the deployment.")
+		printPlexdLeftovers(out, plan.InstancesToDelete)
 	}
 	fmt.Fprintf(out, "\nDone. Deployment %q reconciled.\n", name)
 }
