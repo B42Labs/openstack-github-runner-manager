@@ -4,7 +4,11 @@
 package cloudinit_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -55,17 +59,55 @@ func TestRenderRebootsAtTheEnd(t *testing.T) {
 func TestRenderEmbedsInstallScriptVerbatim(t *testing.T) {
 	p := goodParams()
 	out, _ := cloudinit.Render(p)
-	wantB64 := base64.StdEncoding.EncodeToString(p.InstallScript)
-	if !strings.Contains(string(out), wantB64) {
-		t.Fatalf("user-data does not embed the base64 of install.sh")
+	if got := fileContent(t, string(out), "/opt/ogrm/install.sh"); got != string(p.InstallScript) {
+		t.Fatalf("embedded script does not round-trip to the original, got:\n%s", got)
 	}
-	// And the base64 must round-trip back to the exact script bytes.
-	decoded, err := base64.StdEncoding.DecodeString(wantB64)
+}
+
+// Every file is gzipped before it is base64-encoded, the form cloud-init calls
+// gz+b64: nova caps the user-data at 65535 bytes of base64, which install.sh
+// alone would exceed otherwise.
+func TestRenderGzipsEveryFile(t *testing.T) {
+	out, _ := cloudinit.Render(goodParams())
+	doc := string(out)
+	if n, gz := strings.Count(doc, "  - path: "), strings.Count(doc, "    encoding: gz+b64\n"); n == 0 || gz != n {
+		t.Fatalf("%d of %d write_files entries are gz+b64; want all, got:\n%s", gz, n, doc)
+	}
+	if strings.Contains(doc, "encoding: b64\n") {
+		t.Errorf("no entry may be plain b64 any more")
+	}
+}
+
+// nova rejects a server whose user-data exceeds 65535 bytes of base64, and the
+// client base64-encodes the whole document once more. Render the real
+// install.sh, so a growing installer fails here rather than at the first
+// create.
+func TestRenderWithTheRealInstallScriptFitsNova(t *testing.T) {
+	script, err := os.ReadFile("../../install.sh")
 	if err != nil {
-		t.Fatalf("decode: %v", err)
+		t.Fatalf("read install.sh: %v", err)
 	}
-	if string(decoded) != string(p.InstallScript) {
-		t.Fatalf("embedded script does not round-trip to the original")
+	p := goodParams()
+	p.InstallScript = script
+	out, err := cloudinit.Render(p)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	const novaLimit = 65535
+	n := base64.StdEncoding.EncodedLen(len(out))
+	t.Logf("user-data: %d bytes of base64 (nova accepts %d)", n, novaLimit)
+	if n > novaLimit {
+		t.Errorf("the user-data is %d bytes of base64; nova accepts at most %d", n, novaLimit)
+	}
+}
+
+// The renderer must be a pure function of its input: the same instance renders
+// the same document, so a gzip header must not carry a time stamp.
+func TestRenderIsDeterministic(t *testing.T) {
+	a, _ := cloudinit.Render(goodParams())
+	b, _ := cloudinit.Render(goodParams())
+	if string(a) != string(b) {
+		t.Fatalf("two renders of the same params differ")
 	}
 }
 
@@ -197,25 +239,53 @@ func TestRenderRequiresFields(t *testing.T) {
 	}
 }
 
-// extractEnv pulls the second write_files content block (the env file) out
-// of the rendered document and base64-decodes it. The renderer writes the
-// install script first and the env file second.
+// extractEnv returns the runner's env file out of the rendered document.
 func extractEnv(t *testing.T, doc string) string {
 	t.Helper()
-	const marker = "content: "
-	var blobs []string
+	return fileContent(t, doc, "/opt/ogrm/runner.env")
+}
+
+// files decodes every write_files entry of the rendered document, keyed by
+// path, and records each one's permissions under "<path>#perm".
+func files(t *testing.T, doc string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	var path string
 	for _, line := range strings.Split(doc, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, marker) {
-			blobs = append(blobs, strings.TrimPrefix(line, marker))
+		if after, ok := strings.CutPrefix(line, "- path: "); ok {
+			path = after
 		}
+		if after, ok := strings.CutPrefix(line, "permissions: "); ok {
+			out[path+"#perm"] = strings.Trim(after, "'")
+		}
+		after, ok := strings.CutPrefix(line, "content: ")
+		if !ok {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(after)
+		if err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("gunzip %s: %v", path, err)
+		}
+		content, err := io.ReadAll(zr)
+		if err != nil {
+			t.Fatalf("gunzip %s: %v", path, err)
+		}
+		out[path] = string(content)
 	}
-	if len(blobs) != 2 {
-		t.Fatalf("expected exactly two base64 content blocks, found %d", len(blobs))
+	return out
+}
+
+// fileContent returns the decoded content of one write_files entry.
+func fileContent(t *testing.T, doc, path string) string {
+	t.Helper()
+	content, ok := files(t, doc)[path]
+	if !ok {
+		t.Fatalf("the document writes no %s", path)
 	}
-	decoded, err := base64.StdEncoding.DecodeString(blobs[1])
-	if err != nil {
-		t.Fatalf("decode env block: %v", err)
-	}
-	return string(decoded)
+	return content
 }

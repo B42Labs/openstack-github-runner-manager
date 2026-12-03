@@ -5,10 +5,12 @@ package cli
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -360,24 +362,52 @@ func TestCreatePlanStatesDiskGuard(t *testing.T) {
 	})
 }
 
-// envFromUserData decodes the env file out of a rendered document. The
-// renderer writes install.sh first and the env file second, both base64.
+// envFromUserData decodes the runner's env file out of a rendered document.
 func envFromUserData(t *testing.T, doc []byte) string {
 	t.Helper()
-	var blobs []string
+	return fileFromUserData(t, doc, "/opt/ogrm/runner.env")
+}
+
+// userDataFiles decodes every write_files entry of a rendered document, keyed
+// by path. The renderer writes each one gzipped and base64-encoded.
+func userDataFiles(t *testing.T, doc []byte) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	var path string
 	for _, line := range strings.Split(string(doc), "\n") {
-		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "content: "); ok {
-			blobs = append(blobs, after)
+		line = strings.TrimSpace(line)
+		if after, ok := strings.CutPrefix(line, "- path: "); ok {
+			path = after
 		}
+		after, ok := strings.CutPrefix(line, "content: ")
+		if !ok {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(after)
+		if err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("gunzip %s: %v", path, err)
+		}
+		content, err := io.ReadAll(zr)
+		if err != nil {
+			t.Fatalf("gunzip %s: %v", path, err)
+		}
+		files[path] = string(content)
 	}
-	if len(blobs) != 2 {
-		t.Fatalf("expected two base64 content blocks in the user-data, found %d", len(blobs))
+	return files
+}
+
+// fileFromUserData returns the content of one write_files entry.
+func fileFromUserData(t *testing.T, doc []byte, path string) string {
+	t.Helper()
+	content, ok := userDataFiles(t, doc)[path]
+	if !ok {
+		t.Fatalf("the user-data writes no %s", path)
 	}
-	raw, err := base64.StdEncoding.DecodeString(blobs[1])
-	if err != nil {
-		t.Fatalf("decode env block: %v", err)
-	}
-	return string(raw)
+	return content
 }
 
 // assertUserData checks that each created instance's rendered cloud-init equals
