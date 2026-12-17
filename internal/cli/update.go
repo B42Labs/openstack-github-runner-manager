@@ -43,16 +43,17 @@ type updateFlags struct {
 	// create takes, since an update is a create of the same index. Unlike
 	// create's they have no default: an empty value means "keep what the
 	// instance being replaced has", and only an explicit flag overrides it.
-	image              string
-	flavor             string
-	labels             string
-	az                 string
-	volumeSize         int
-	volumeType         string
-	keepVolumes        bool
-	noDiskGuard        bool
-	diskGuardThreshold int
-	diskGuardInterval  time.Duration
+	image                  string
+	flavor                 string
+	labels                 string
+	az                     string
+	volumeSize             int
+	volumeType             string
+	keepVolumes            bool
+	noDiskGuard            bool
+	diskGuardThreshold     int
+	diskGuardInterval      time.Duration
+	diskGuardBuildCacheMax int
 
 	// only restricts the update to these 1-based instance counters, ascending.
 	// Empty means every instance the deployment has.
@@ -87,8 +88,9 @@ func parseUpdateFlags(args []string, out io.Writer) (*updateFlags, error) {
 	fs.StringVar(&f.volumeType, "volume-type", "", "Cinder volume type for the rebuilt boot volumes (default: each volume's current type)")
 	fs.BoolVar(&f.keepVolumes, "keep-volumes", false, "keep boot volumes when a rebuilt instance is later deleted (default: delete with the instance)")
 	fs.BoolVar(&f.noDiskGuard, "no-disk-guard", false, "do not install the on-instance disk guard on the rebuilt instances")
-	fs.IntVar(&f.diskGuardThreshold, "disk-guard-threshold", config.DefaultDiskGuardThreshold, "filesystem usage in percent at or above which the disk guard also discards image and tool caches")
+	fs.IntVar(&f.diskGuardThreshold, "disk-guard-threshold", config.DefaultDiskGuardThreshold, "filesystem usage in percent at or above which the disk guard also discards image, build, and tool caches")
 	fs.DurationVar(&f.diskGuardInterval, "disk-guard-interval", config.DefaultDiskGuardInterval, "how often the disk guard's timer re-checks the filesystem")
+	fs.IntVar(&f.diskGuardBuildCacheMax, "disk-guard-build-cache-max", config.DefaultDiskGuardBuildCacheMax, "how much Docker build cache in GB the disk guard leaves for the next job")
 	fs.DurationVar(&f.pollInterval, "poll-interval", defaultUpdatePollInterval, "how often to ask GitHub whether a runner is idle, or whether the rebuilt one is online")
 	fs.DurationVar(&f.idleTimeout, "idle-timeout", 0, "give up on an instance whose runner stays busy this long (0 = wait as long as it takes)")
 	fs.DurationVar(&f.readyTimeout, "ready-timeout", defaultUpdateReadyTimeout, "how long to wait for a rebuilt runner to come online before moving on to the next instance (0 = do not wait)")
@@ -101,6 +103,9 @@ func parseUpdateFlags(args []string, out io.Writer) (*updateFlags, error) {
 	}
 	if f.name == "" {
 		return nil, fmt.Errorf("-name is required")
+	}
+	if err := checkBuildCacheMax(f.noDiskGuard, f.diskGuardBuildCacheMax); err != nil {
+		return nil, err
 	}
 	f.repo = strings.TrimSpace(f.repo)
 	if f.repo != "" {
@@ -200,6 +205,7 @@ func configFromUpdateFlags(f *updateFlags) config.Config {
 		DiskGuard:                  !f.noDiskGuard,
 		DiskGuardThreshold:         f.diskGuardThreshold,
 		DiskGuardInterval:          f.diskGuardInterval,
+		DiskGuardBuildCacheMax:     f.diskGuardBuildCacheMax,
 	}
 }
 
@@ -344,15 +350,16 @@ func replaceInstance(ctx context.Context, f *updateFlags, cfg config.Config, nam
 		return fmt.Errorf("minted registration token is empty")
 	}
 	userData, err := cloudinit.Render(cloudinit.Params{
-		RepoURL:            repo,
-		Token:              token,
-		RunnerName:         runnerName,
-		Labels:             cfg.Labels,
-		InstallScript:      env.InstallScript,
-		DiskGuard:          cfg.DiskGuard,
-		DiskGuardThreshold: cfg.DiskGuardThreshold,
-		DiskGuardInterval:  cfg.DiskGuardInterval,
-		Plexd:              cloudInitPlexd(cfg.Plexd),
+		RepoURL:                repo,
+		Token:                  token,
+		RunnerName:             runnerName,
+		Labels:                 cfg.Labels,
+		InstallScript:          env.InstallScript,
+		DiskGuard:              cfg.DiskGuard,
+		DiskGuardThreshold:     cfg.DiskGuardThreshold,
+		DiskGuardInterval:      cfg.DiskGuardInterval,
+		DiskGuardBuildCacheMax: cfg.DiskGuardBuildCacheMax,
+		Plexd:                  cloudInitPlexd(cfg.Plexd),
 	})
 	if err != nil {
 		return fmt.Errorf("render user-data: %w", err)

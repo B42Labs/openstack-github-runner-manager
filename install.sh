@@ -48,6 +48,9 @@
 #                         systemd timer re-checks the filesystem
 #   DISK_GUARD_PATH       (default: /var/lib/docker) - the path whose
 #                         filesystem is watched
+#   DISK_GUARD_BUILD_CACHE_MAX
+#                         GB, >= 1 (default: 20) - how much Docker build cache
+#                         the guard leaves for the next job
 # ------------------------------------------------------------------------------
 
 set -euo pipefail
@@ -70,6 +73,7 @@ DISK_GUARD_INTERVAL="${DISK_GUARD_INTERVAL:-900}"
 # is where a KinD runner's space actually goes. On a stock cloud image this is
 # the root filesystem; with a separate Docker volume it follows that volume.
 DISK_GUARD_PATH="${DISK_GUARD_PATH:-/var/lib/docker}"
+DISK_GUARD_BUILD_CACHE_MAX="${DISK_GUARD_BUILD_CACHE_MAX:-20}"
 
 # --- Preconditions ------------------------------------------------------------
 if [[ "${EUID}" -ne 0 ]]; then
@@ -97,6 +101,10 @@ if [[ "${DISK_GUARD_ENABLED}" == "true" ]]; then
   fi
   if [[ ! "${DISK_GUARD_INTERVAL}" =~ ^[0-9]+$ ]] || (( DISK_GUARD_INTERVAL < 60 )); then
     echo "ERROR: DISK_GUARD_INTERVAL must be an integer >= 60 seconds (got '${DISK_GUARD_INTERVAL}')." >&2
+    exit 1
+  fi
+  if [[ ! "${DISK_GUARD_BUILD_CACHE_MAX}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: DISK_GUARD_BUILD_CACHE_MAX must be an integer >= 1 GB (got '${DISK_GUARD_BUILD_CACHE_MAX}')." >&2
     exit 1
   fi
 fi
@@ -472,9 +480,11 @@ fi
 #                   (cancelled job, runner crash, reboot), for a disk that
 #                   fills while a long job is in flight, and for the backlog a
 #                   hook ran out of time for.
-#   * escalation  - the routine post-job pass keeps tagged images and tool
-#                   caches so the next job stays fast; only once usage reaches
-#                   DISK_GUARD_THRESHOLD does the guard throw those away too.
+#   * escalation  - the routine post-job pass keeps tagged images, the build
+#                   cache up to DISK_GUARD_BUILD_CACHE_MAX, and tool caches so
+#                   the next job stays fast; only once usage reaches
+#                   DISK_GUARD_THRESHOLD does the guard trim the Go build
+#                   cache and, if that is not enough, throw the rest away too.
 #                   A hook runs on the job's clock, so there the escalation
 #                   stops after a fixed time budget; the timer has no limit.
 #
@@ -515,6 +525,10 @@ else
 
   install -d -m 0755 "${OGRM_DIR}"
 
+  # Go's default GOCACHE. A job that moves its GOCACHE elsewhere looks after
+  # that directory itself.
+  RUNNER_HOME="$(getent passwd "${RUNNER_USER}" | cut -d: -f6)"
+
   # The guard is generated in two parts: a header carrying this instance's
   # values, then the body verbatim (quoted heredoc), so nothing in the script
   # is expanded by this installer.
@@ -525,6 +539,8 @@ RUNNER_USER='${RUNNER_USER}'
 RUNNER_DIR='${RUNNER_DIR}'
 THRESHOLD=${DISK_GUARD_THRESHOLD}
 GUARD_PATH='${DISK_GUARD_PATH}'
+BUILD_CACHE_MAX='${DISK_GUARD_BUILD_CACHE_MAX}GB'
+GO_BUILD_CACHE='${RUNNER_HOME}/.cache/go-build'
 EOF
 
   cat >> "${OGRM_DIR}/disk-guard.sh" <<'GUARD'
@@ -543,15 +559,20 @@ EOF
 # is only ever called where it is safe:
 #
 #   reclaim_safe           cannot disturb a running job: journal, apt cache,
-#                          /tmp per the tmpfiles policy, exited containers and
-#                          dangling images/build cache. While a job is in
-#                          flight these are additionally filtered to entries
-#                          older than 2h, so nothing the job just created is
-#                          taken away from it.
+#                          /tmp per the tmpfiles policy, exited containers,
+#                          dangling images, and the build cache beyond
+#                          BUILD_CACHE_MAX. While a job is in flight the Docker
+#                          data is filtered to entries older than 2h instead,
+#                          so nothing the job just created is taken away from
+#                          it.
 #   reclaim_clusters       deletes every KinD cluster. The biggest single win
 #                          on a KinD runner - each node is a container with its
 #                          own image store - and safe whenever the job that
 #                          created a cluster is over.
+#   reclaim_go_build       the Go build cache entries no build has used for two
+#                          days. Only at the threshold and never under a job's
+#                          steps; it comes before reclaim_docker, because the
+#                          next job hardly misses what it takes.
 #   reclaim_docker         every unused image, volume and the whole build
 #                          cache. Correct but expensive: the next job re-pulls.
 #                          In a job hook it stops once the hook's time budget
@@ -591,6 +612,10 @@ BREAKDOWN_TOP=12
 # stops pruning after this many seconds and leaves the rest to the next pass or
 # to the timer, which no job waits on.
 HOOK_BUDGET_SECONDS=60
+# Go deletes a build cache entry once no build has used it for five days and
+# knows no size limit, so on a busy runner the cache grows to tens of GB. At
+# the threshold the guard shortens the five days to this.
+GO_BUILD_CACHE_MAX_AGE_MINUTES=2880
 # The value of $SECONDS at which the current hook's budget runs out; empty
 # (the timer, a report) means no limit.
 DEADLINE=
@@ -630,12 +655,14 @@ docker_up() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; 
 
 budget_spent() { [[ -n "${DEADLINE}" ]] && (( SECONDS >= DEADLINE )); }
 
-# in_budget runs a Docker prune, cut off when the hook's budget runs out. Only
-# a prune goes through here, because only a prune is safe to cut off: the
-# daemon stops it between two objects once its client is gone, and what it
-# already removed stays removed. An interrupted apt-get leaves dpkg broken, an
-# interrupted rm can leave a tool cache marked complete with half its files
-# gone, and a half-deleted KinD cluster fails the next job's `kind create`.
+# in_budget runs a Docker prune or the trim of the Go build cache, cut off when
+# the hook's budget runs out. Only these two go through here, because only they
+# are safe to cut off: the daemon stops a prune between two objects once its
+# client is gone, the entries of the Go build cache do not depend on each
+# other, and what is already removed stays removed. An interrupted apt-get
+# leaves dpkg broken, an interrupted rm can leave a tool cache marked complete
+# with half its files gone, and a half-deleted KinD cluster fails the next
+# job's `kind create`.
 in_budget() {
   [[ -n "${DEADLINE}" ]] || { "$@"; return; }
   local left=$(( DEADLINE - SECONDS ))
@@ -644,20 +671,42 @@ in_budget() {
 }
 
 reclaim_safe() {
-  log "reclaiming: logs, package cache, dangling Docker data"
+  log "reclaiming: logs, package cache, dangling Docker data, old build cache"
   journalctl --vacuum-size=200M >/dev/null 2>&1
   apt-get clean >/dev/null 2>&1
   systemd-tmpfiles --clean >/dev/null 2>&1
   find "${RUNNER_DIR}/_diag" -type f -name '*.log' -mtime +2 -delete 2>/dev/null
   docker_up || return 0
   # With a job in flight, spare anything it may have created itself.
-  local filter=()
+  #
+  # DECISION: between jobs the build cache is capped, not pruned. A plain
+  # `docker builder prune -f` deletes every entry no image holds, the
+  # `RUN --mount=type=cache` mounts included, so each job compiled and
+  # downloaded from nothing what the one before it had just cached. The age
+  # filter stays for a job in flight: this then runs only at the threshold,
+  # where space counts for more than the next build.
+  local filter=() build_cache=(--max-used-space "${BUILD_CACHE_MAX}")
   if job_active; then
     filter=(--filter until=2h)
+    build_cache=("${filter[@]}")
   fi
   in_budget docker container prune -f "${filter[@]}" >/dev/null 2>&1
   in_budget docker image prune -f "${filter[@]}" >/dev/null 2>&1
-  in_budget docker builder prune -f "${filter[@]}" >/dev/null 2>&1
+  in_budget docker builder prune -f "${build_cache[@]}" >/dev/null 2>&1
+}
+
+# reclaim_go_build deletes what Go's own trim would: the <hash>-a and <hash>-d
+# files in the cache's two-digit directories. Go rebuilds an entry it misses.
+# The fuzz corpus lies deeper and stays, and so do cached executables, which
+# are directories. Go renews an entry's mtime when a build uses it, at most
+# once an hour, so the mtime is the time of the last use. It runs as the runner
+# user, because jobs write that directory and root must not follow them.
+reclaim_go_build() {
+  [[ -d "${GO_BUILD_CACHE}" ]] || return 0
+  log "reclaiming: Go build cache entries unused for $(( GO_BUILD_CACHE_MAX_AGE_MINUTES / 1440 )) days"
+  in_budget sudo -u "${RUNNER_USER}" find "${GO_BUILD_CACHE}" -mindepth 2 -maxdepth 2 -type f \
+    -path '*/[0-9a-f][0-9a-f]/*' '(' -name '*-a' -o -name '*-d' ')' \
+    -mmin "+${GO_BUILD_CACHE_MAX_AGE_MINUTES}" -delete >/dev/null 2>&1
 }
 
 reclaim_clusters() {
@@ -785,6 +834,9 @@ case "${1:-report}" in
       # which is why reclaim_runner_caches stays out of this path.
       if above_threshold; then
         reclaim_clusters
+        reclaim_go_build
+      fi
+      if above_threshold; then
         reclaim_docker
       fi
       report
@@ -804,6 +856,9 @@ case "${1:-report}" in
     reclaim_safe
     if above_threshold; then
       log "still at or above ${THRESHOLD}% after the routine sweep"
+      reclaim_go_build
+    fi
+    if above_threshold; then
       reclaim_docker
       # Removing the caches cannot be cut off half-way, so it only starts
       # while there is time left.
@@ -822,9 +877,14 @@ case "${1:-report}" in
         log "at or above ${THRESHOLD}% with no job running; full reclaim"
         reclaim_safe
         reclaim_clusters
-        reclaim_docker
-        reclaim_runner_caches
         purge_work_temp
+        reclaim_go_build
+        # What is left costs the next job its images and caches, so it only
+        # goes when the steps above were not enough.
+        if above_threshold; then
+          reclaim_docker
+          reclaim_runner_caches
+        fi
       fi
       report
     fi
