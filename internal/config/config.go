@@ -46,6 +46,11 @@ const (
 	DefaultDiskGuardThreshold = 80
 	DefaultDiskGuardInterval  = 15 * time.Minute
 
+	// DefaultDiskGuardBuildCacheMax is the Docker build cache in GB the guard
+	// leaves between jobs. 20 GB holds the layers and cache mounts of several
+	// image builds and is a fifth of the default volume.
+	DefaultDiskGuardBuildCacheMax = 20
+
 	// minDiskGuardInterval keeps the timer from running so often that the
 	// checks themselves become the load on the instance.
 	minDiskGuardInterval = time.Minute
@@ -134,6 +139,11 @@ type Config struct {
 	// completed hook, and for a disk filling during one long job.
 	DiskGuardInterval time.Duration
 
+	// DiskGuardBuildCacheMax is how much Docker build cache, in GB, the guard
+	// leaves between jobs. Below the threshold it only removes what exceeds
+	// this; at the threshold the whole cache can go.
+	DiskGuardBuildCacheMax int
+
 	// Plexd, when set, installs the plexd agent on every new instance and
 	// enrols it as a Node of a plexsphere Project. Nil installs none.
 	Plexd *Plexd
@@ -174,6 +184,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.DiskGuardInterval == 0 {
 		c.DiskGuardInterval = DefaultDiskGuardInterval
+	}
+	if c.DiskGuardBuildCacheMax == 0 {
+		c.DiskGuardBuildCacheMax = DefaultDiskGuardBuildCacheMax
 	}
 	if c.Plexd != nil {
 		c.Plexd.ApplyDefaults()
@@ -245,6 +258,9 @@ func (c *Config) Validate() error {
 		}
 		if c.DiskGuardInterval < minDiskGuardInterval {
 			return fmt.Errorf("disk guard interval %s is too short (must be >= %s)", c.DiskGuardInterval, minDiskGuardInterval)
+		}
+		if c.DiskGuardBuildCacheMax < 1 {
+			return fmt.Errorf("disk guard build cache limit %d GB is too small (must be >= 1)", c.DiskGuardBuildCacheMax)
 		}
 	}
 	if c.Plexd != nil {

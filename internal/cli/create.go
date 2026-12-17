@@ -53,9 +53,10 @@ type createFlags struct {
 
 	// The disk guard is on by default, so the flag that turns it off is the
 	// negative one — same shape as -keep-volumes.
-	noDiskGuard        bool
-	diskGuardThreshold int
-	diskGuardInterval  time.Duration
+	noDiskGuard            bool
+	diskGuardThreshold     int
+	diskGuardInterval      time.Duration
+	diskGuardBuildCacheMax int
 
 	plexd   plexdSettings
 	connect connectSettings
@@ -86,8 +87,9 @@ func parseCreateFlags(args []string, out io.Writer) (*createFlags, error) {
 	fs.StringVar(&f.volumeType, "volume-type", config.DefaultVolumeType, "Cinder volume type for the boot volume")
 	fs.BoolVar(&f.keepVolumes, "keep-volumes", false, "keep boot volumes when an instance is deleted (default: delete with the instance)")
 	fs.BoolVar(&f.noDiskGuard, "no-disk-guard", false, "do not install the on-instance disk guard (leftover KinD clusters and Docker layers are then never reclaimed)")
-	fs.IntVar(&f.diskGuardThreshold, "disk-guard-threshold", config.DefaultDiskGuardThreshold, "filesystem usage in percent at or above which the disk guard also discards image and tool caches")
+	fs.IntVar(&f.diskGuardThreshold, "disk-guard-threshold", config.DefaultDiskGuardThreshold, "filesystem usage in percent at or above which the disk guard also discards image, build, and tool caches")
 	fs.DurationVar(&f.diskGuardInterval, "disk-guard-interval", config.DefaultDiskGuardInterval, "how often the disk guard's timer re-checks the filesystem (the per-job hooks run regardless)")
+	fs.IntVar(&f.diskGuardBuildCacheMax, "disk-guard-build-cache-max", config.DefaultDiskGuardBuildCacheMax, "how much Docker build cache in GB the disk guard leaves for the next job")
 	fs.BoolVar(&f.assumeYes, "yes", false, "do not prompt for confirmation before changing resources")
 	bindPlexdFlags(fs, &f.plexd)
 	bindConnectFlags(fs, &f.connect)
@@ -97,6 +99,9 @@ func parseCreateFlags(args []string, out io.Writer) (*createFlags, error) {
 	}
 	if f.name == "" {
 		return nil, fmt.Errorf("-name is required")
+	}
+	if err := checkBuildCacheMax(f.noDiskGuard, f.diskGuardBuildCacheMax); err != nil {
+		return nil, err
 	}
 	if err := f.connect.validate(); err != nil {
 		return nil, err
@@ -175,6 +180,7 @@ func configFromFlags(f *createFlags) config.Config {
 		DiskGuard:                  !f.noDiskGuard,
 		DiskGuardThreshold:         f.diskGuardThreshold,
 		DiskGuardInterval:          f.diskGuardInterval,
+		DiskGuardBuildCacheMax:     f.diskGuardBuildCacheMax,
 	}
 }
 
@@ -222,15 +228,16 @@ func createWith(ctx context.Context, f *createFlags, cfg config.Config, names na
 		}
 		for k, idx := range plan.InstancesToCreate {
 			ud, err := cloudinit.Render(cloudinit.Params{
-				RepoURL:            repo,
-				Token:              tokens[k],
-				RunnerName:         names.Server(idx),
-				Labels:             cfg.Labels,
-				InstallScript:      env.InstallScript,
-				DiskGuard:          cfg.DiskGuard,
-				DiskGuardThreshold: cfg.DiskGuardThreshold,
-				DiskGuardInterval:  cfg.DiskGuardInterval,
-				Plexd:              cloudInitPlexd(cfg.Plexd),
+				RepoURL:                repo,
+				Token:                  tokens[k],
+				RunnerName:             names.Server(idx),
+				Labels:                 cfg.Labels,
+				InstallScript:          env.InstallScript,
+				DiskGuard:              cfg.DiskGuard,
+				DiskGuardThreshold:     cfg.DiskGuardThreshold,
+				DiskGuardInterval:      cfg.DiskGuardInterval,
+				DiskGuardBuildCacheMax: cfg.DiskGuardBuildCacheMax,
+				Plexd:                  cloudInitPlexd(cfg.Plexd),
 			})
 			if err != nil {
 				return fmt.Errorf("render user-data for %s: %w", names.Server(idx), err)
@@ -323,6 +330,17 @@ func reuseWarnings(cfg config.Config, plan openstack.ReconcilePlan) []string {
 	return warnings
 }
 
+// checkBuildCacheMax rejects a -disk-guard-build-cache-max below 1. The config
+// cannot: ApplyDefaults turns a 0 into the default, so an operator asking for
+// no build cache at all would silently get 20 GB. Without the guard nothing
+// reads the value.
+func checkBuildCacheMax(noDiskGuard bool, gb int) error {
+	if !noDiskGuard && gb < 1 {
+		return fmt.Errorf("-disk-guard-build-cache-max must be at least 1 (GB)")
+	}
+	return nil
+}
+
 // diskGuardSummary renders the guard's configuration for the plan, in the terms
 // an operator reasons about: when it starts discarding caches, and how often it
 // looks. The per-job hooks are unconditional, so they are stated as such.
@@ -330,8 +348,8 @@ func diskGuardSummary(cfg config.Config) string {
 	if !cfg.DiskGuard {
 		return "off - nothing reclaims leftover KinD clusters or Docker layers"
 	}
-	return fmt.Sprintf("on - reclaims after every job, discards caches at %d%% used, timer every %s",
-		cfg.DiskGuardThreshold, cfg.DiskGuardInterval)
+	return fmt.Sprintf("on - reclaims after every job, keeps up to %d GB of build cache, discards caches at %d%% used, timer every %s",
+		cfg.DiskGuardBuildCacheMax, cfg.DiskGuardThreshold, cfg.DiskGuardInterval)
 }
 
 // printReconcileSummary closes out a successful reconcile: it reports the new

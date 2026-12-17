@@ -56,6 +56,21 @@ func TestParseCreateFlagsDefaults(t *testing.T) {
 	}
 }
 
+// A 0 must not reach ApplyDefaults, which would turn it into the default.
+func TestBuildCacheMaxRejectsZero(t *testing.T) {
+	zero := []string{"-name", "acme", "-disk-guard-build-cache-max", "0"}
+	if _, err := parseCreateFlags(zero, io.Discard); err == nil {
+		t.Error("create accepted -disk-guard-build-cache-max 0, which would silently become the default")
+	}
+	if _, err := parseUpdateFlags(zero, io.Discard); err == nil {
+		t.Error("update accepted -disk-guard-build-cache-max 0, which would silently become the default")
+	}
+	// Nothing reads the value without the guard.
+	if _, err := parseCreateFlags(append(zero, "-no-disk-guard"), io.Discard); err != nil {
+		t.Errorf("-no-disk-guard must ignore the guard's settings, got: %v", err)
+	}
+}
+
 // The guard's flags must survive the flag -> Config -> cloud-init hand-off,
 // since that is the only path by which they reach the instance.
 func TestConfigFromFlagsCarriesDiskGuard(t *testing.T) {
@@ -63,6 +78,7 @@ func TestConfigFromFlagsCarriesDiskGuard(t *testing.T) {
 		"-name", "acme",
 		"-disk-guard-threshold", "65",
 		"-disk-guard-interval", "5m",
+		"-disk-guard-build-cache-max", "35",
 	}, io.Discard)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -77,6 +93,9 @@ func TestConfigFromFlagsCarriesDiskGuard(t *testing.T) {
 	}
 	if cfg.DiskGuardInterval != 5*time.Minute {
 		t.Errorf("DiskGuardInterval = %s; want 5m", cfg.DiskGuardInterval)
+	}
+	if cfg.DiskGuardBuildCacheMax != 35 {
+		t.Errorf("DiskGuardBuildCacheMax = %d; want 35", cfg.DiskGuardBuildCacheMax)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("Validate() rejected the parsed flags: %v", err)

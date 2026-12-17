@@ -117,12 +117,13 @@ const itRepo = "https://github.com/acme/example"
 // invocation would.
 func baseFlags() *createFlags {
 	return &createFlags{
-		name:               "acme",
-		prefix:             "ogrm",
-		repo:               itRepo,
-		assumeYes:          true,
-		diskGuardThreshold: config.DefaultDiskGuardThreshold,
-		diskGuardInterval:  config.DefaultDiskGuardInterval,
+		name:                   "acme",
+		prefix:                 "ogrm",
+		repo:                   itRepo,
+		assumeYes:              true,
+		diskGuardThreshold:     config.DefaultDiskGuardThreshold,
+		diskGuardInterval:      config.DefaultDiskGuardInterval,
+		diskGuardBuildCacheMax: config.DefaultDiskGuardBuildCacheMax,
 	}
 }
 
@@ -425,14 +426,15 @@ func assertUserData(t *testing.T, spec openstack.Spec, f *createFlags, tokenByIn
 			continue
 		}
 		want, err := cloudinit.Render(cloudinit.Params{
-			RepoURL:            itRepo,
-			Token:              token,
-			RunnerName:         itNames.Server(idx),
-			Labels:             f.labels,
-			InstallScript:      []byte("#!/bin/bash\necho install\n"),
-			DiskGuard:          !f.noDiskGuard,
-			DiskGuardThreshold: f.diskGuardThreshold,
-			DiskGuardInterval:  f.diskGuardInterval,
+			RepoURL:                itRepo,
+			Token:                  token,
+			RunnerName:             itNames.Server(idx),
+			Labels:                 f.labels,
+			InstallScript:          []byte("#!/bin/bash\necho install\n"),
+			DiskGuard:              !f.noDiskGuard,
+			DiskGuardThreshold:     f.diskGuardThreshold,
+			DiskGuardInterval:      f.diskGuardInterval,
+			DiskGuardBuildCacheMax: f.diskGuardBuildCacheMax,
 		})
 		if err != nil {
 			t.Fatalf("render expected user-data: %v", err)

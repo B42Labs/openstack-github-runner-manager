@@ -92,13 +92,14 @@ func updateFixture(idx ...int) (*fakeUpdater, *fakeRegistry, *[]string) {
 // test that waits does not take wall-clock time.
 func baseUpdateFlags() *updateFlags {
 	return &updateFlags{
-		name:               "acme",
-		prefix:             "ogrm",
-		assumeYes:          true,
-		diskGuardThreshold: 80,
-		diskGuardInterval:  15 * time.Minute,
-		pollInterval:       time.Millisecond,
-		readyTimeout:       time.Second,
+		name:                   "acme",
+		prefix:                 "ogrm",
+		assumeYes:              true,
+		diskGuardThreshold:     80,
+		diskGuardInterval:      15 * time.Minute,
+		diskGuardBuildCacheMax: 20,
+		pollInterval:           time.Millisecond,
+		readyTimeout:           time.Second,
 	}
 }
 
@@ -152,7 +153,7 @@ func TestUpdateReplacesEveryInstanceInOrder(t *testing.T) {
 		if spec.RepoURL != itRepo {
 			t.Errorf("spec %d records repo %q; want %q", k, spec.RepoURL, itRepo)
 		}
-		assertUserData(t, spec, &createFlags{diskGuardThreshold: 80, diskGuardInterval: 15 * time.Minute}, map[int]string{idx: fmt.Sprintf("minted-%d", idx)})
+		assertUserData(t, spec, &createFlags{diskGuardThreshold: 80, diskGuardInterval: 15 * time.Minute, diskGuardBuildCacheMax: 20}, map[int]string{idx: fmt.Sprintf("minted-%d", idx)})
 	}
 	// The new runners are what GitHub knows afterwards; the old ones are gone.
 	var ids []int64

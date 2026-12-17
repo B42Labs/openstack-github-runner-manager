@@ -18,13 +18,14 @@ import (
 
 func goodParams() cloudinit.Params {
 	return cloudinit.Params{
-		RepoURL:            "https://github.com/acme/example",
-		Token:              "TOKEN-A",
-		RunnerName:         "ogrm-acme-001",
-		InstallScript:      []byte("#!/usr/bin/env bash\necho hi\n"),
-		DiskGuard:          true,
-		DiskGuardThreshold: 80,
-		DiskGuardInterval:  15 * time.Minute,
+		RepoURL:                "https://github.com/acme/example",
+		Token:                  "TOKEN-A",
+		RunnerName:             "ogrm-acme-001",
+		InstallScript:          []byte("#!/usr/bin/env bash\necho hi\n"),
+		DiskGuard:              true,
+		DiskGuardThreshold:     80,
+		DiskGuardInterval:      15 * time.Minute,
+		DiskGuardBuildCacheMax: 20,
 	}
 }
 
@@ -154,6 +155,7 @@ func TestRenderPassesDiskGuardSettings(t *testing.T) {
 	p := goodParams()
 	p.DiskGuardThreshold = 70
 	p.DiskGuardInterval = 20 * time.Minute
+	p.DiskGuardBuildCacheMax = 35
 	out, err := cloudinit.Render(p)
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -164,6 +166,7 @@ func TestRenderPassesDiskGuardSettings(t *testing.T) {
 		"DISK_GUARD_THRESHOLD='70'",
 		// Seconds, not Go's "20m0s": the value lands in OnUnitActiveSec.
 		"DISK_GUARD_INTERVAL='1200'",
+		"DISK_GUARD_BUILD_CACHE_MAX='35'",
 	} {
 		if !strings.Contains(env, want) {
 			t.Errorf("env file missing line %q; env was:\n%s", want, env)
@@ -197,6 +200,7 @@ func TestRenderRejectsImpossibleDiskGuardSettings(t *testing.T) {
 		"threshold negative": func(p *cloudinit.Params) { p.DiskGuardThreshold = -1 },
 		"threshold full":     func(p *cloudinit.Params) { p.DiskGuardThreshold = 100 },
 		"interval too short": func(p *cloudinit.Params) { p.DiskGuardInterval = 30 * time.Second },
+		"build cache zero":   func(p *cloudinit.Params) { p.DiskGuardBuildCacheMax = 0 },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -216,6 +220,7 @@ func TestRenderIgnoresDiskGuardSettingsWhenDisabled(t *testing.T) {
 	p.DiskGuard = false
 	p.DiskGuardThreshold = 0
 	p.DiskGuardInterval = 0
+	p.DiskGuardBuildCacheMax = 0
 	if _, err := cloudinit.Render(p); err != nil {
 		t.Fatalf("Render: %v", err)
 	}
