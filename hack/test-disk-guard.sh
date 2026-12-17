@@ -32,6 +32,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/ogrm-disk-guard-test.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 
 RUNNER="${WORK}/runner"
+GOCACHE_DIR="${WORK}/go-build"
 mkdir -p "${WORK}/bin" "${RUNNER}/_work/_temp" "${RUNNER}/_work/_actions" "${RUNNER}/_work/_tool" "${RUNNER}/_diag" "${WORK}/run"
 
 # --- build the guard under test -----------------------------------------------
@@ -48,6 +49,8 @@ BUDGET=3
   printf "RUNNER_DIR='%s'\n" "${RUNNER}"
   printf 'THRESHOLD=80\n'
   printf "GUARD_PATH='%s'\n" "${WORK}"
+  printf "BUILD_CACHE_MAX='20GB'\n"
+  printf "GO_BUILD_CACHE='%s'\n" "${GOCACHE_DIR}"
 } > "${GUARD}"
 awk '/^  cat >> "\$\{OGRM_DIR\}\/disk-guard\.sh" <<.GUARD.$/ { inside = 1; next }
      /^GUARD$/                                              { inside = 0 }
@@ -126,9 +129,15 @@ done
 # df stub: the reported usage comes from DF_PCT, so a case can put the sandbox
 # at any fill level without touching a real filesystem. The filesystem is
 # always mounted on /; DF_FAIL makes df find none, as for a path that is gone.
-cat > "${WORK}/bin/df" <<'EOF'
+# DF_PCT_FREED is the level once the old Go build cache entry is gone, for a
+# disk that trimming that cache brings back below the threshold.
+cat > "${WORK}/bin/df" <<EOF
 #!/usr/bin/env bash
+OLD_ENTRY='${GOCACHE_DIR}/ab/old-d'
+EOF
+cat >> "${WORK}/bin/df" <<'EOF'
 pct="${DF_PCT:-42}"
+[[ -n "${DF_PCT_FREED:-}" && ! -e "${OLD_ENTRY}" ]] && pct="${DF_PCT_FREED}"
 echo "Filesystem Size Used Avail Use% Mounted on"
 [[ -n "${DF_FAIL:-}" ]] && exit 1
 echo "/dev/vda1 100G ${pct}G $((100 - pct))G ${pct}% /"
@@ -170,6 +179,26 @@ fail() {
   sed 's/^/  /' "${CALLS}" >&2
   exit 1
 }
+
+# fill_go_cache lays out a Go build cache: an entry used now, one last used
+# three days ago, and three old things the trim must leave alone - the fuzz
+# corpus, Go's own bookkeeping file, and a cached executable, a directory.
+fill_go_cache() {
+  rm -rf "${GOCACHE_DIR}"
+  mkdir -p "${GOCACHE_DIR}/ab/exe-d" "${GOCACHE_DIR}/fuzz/pkg/FuzzX"
+  touch "${GOCACHE_DIR}/ab/new-a" "${GOCACHE_DIR}/ab/new-d"
+  touch -d '3 days ago' "${GOCACHE_DIR}/ab/old-a" "${GOCACHE_DIR}/ab/old-d" \
+    "${GOCACHE_DIR}/fuzz/pkg/FuzzX/corpus-d" "${GOCACHE_DIR}/fuzz/x-d" "${GOCACHE_DIR}/trim.txt" \
+    "${GOCACHE_DIR}/ab/exe-d/tool" "${GOCACHE_DIR}/ab/exe-d"
+}
+go_cache_trimmed() {
+  [[ ! -e "${GOCACHE_DIR}/ab/old-a" && ! -e "${GOCACHE_DIR}/ab/old-d" ]] || fail "old Go build cache entries survived"
+  local keep
+  for keep in ab/new-a ab/new-d ab/exe-d/tool fuzz/pkg/FuzzX/corpus-d fuzz/x-d trim.txt; do
+    [[ -e "${GOCACHE_DIR}/${keep}" ]] || fail "the trim took ${keep}"
+  done
+}
+go_cache_untouched() { [[ -e "${GOCACHE_DIR}/ab/old-a" && -e "${GOCACHE_DIR}/ab/old-d" ]] || fail "the Go build cache was trimmed"; }
 
 called()     { grep -q -- "$1" "${CALLS}" || fail "expected call: $1"; }
 not_called() { ! grep -q -- "$1" "${CALLS}" || fail "unexpected call: $1"; }
@@ -241,6 +270,7 @@ grep -q 'WARNING: still at or above' "${WORK}/pre.out" \
 start "timer during that job only takes what cannot belong to it"
 run 91 timer > /dev/null
 called "docker image prune -f --filter until=2h"
+called "docker builder prune -f --filter until=2h$"
 not_called "system prune"
 not_called "kind delete"
 
@@ -251,6 +281,50 @@ called "kind delete clusters --all"
 called "docker image prune -f"   # unfiltered now: no job is in flight
 not_called "until=2h"
 not_called "system prune"        # below the threshold the next job keeps its images
+
+# An uncapped `docker builder prune -f` deletes everything no image holds, the
+# cache mounts of the next build included.
+start "post-job caps the build cache instead of emptying it"
+fill_go_cache
+run 42 post-job > /dev/null
+called "docker builder prune -f --max-used-space 20GB$"
+[[ "$(grep -c 'docker builder prune' "${CALLS}")" == 1 ]] || fail "the build cache was pruned more than once"
+go_cache_untouched               # there is room, so old entries may stay
+
+start "post-job on a tight disk trims the Go build cache, and stops there if that is enough"
+fill_go_cache
+DF_PCT_FREED=70 run 91 post-job > "${WORK}/post.out"
+go_cache_trimmed
+not_called "system prune"
+not_called "builder prune -af"
+not_called "autoremove"
+grep -q 'Go build cache entries unused for 2 days' "${WORK}/post.out" || fail "the trim must say so in the job log"
+
+start "pre-job on a tight disk trims the Go build cache before it drops images"
+fill_go_cache
+DF_PCT_FREED=70 run 91 pre-job > /dev/null
+go_cache_trimmed
+not_called "system prune"
+
+start "the timer leaves the Go build cache alone under a job"
+fill_go_cache
+run 91 timer > /dev/null
+go_cache_untouched
+rm -f "${WORK}/run/job-active"
+
+start "the idle timer trims the Go build cache, and stops there if that is enough"
+fill_go_cache
+DF_PCT_FREED=70 run 91 timer > /dev/null
+go_cache_trimmed
+called "kind delete clusters --all"
+not_called "system prune"
+not_called "autoremove"
+
+start "a tight disk without a Go build cache goes on to the images"
+rm -rf "${GOCACHE_DIR}"
+run 91 post-job > "${WORK}/post.out"
+called "docker system prune -af --volumes"
+! grep -q 'Go build cache' "${WORK}/post.out" || fail "trimmed a Go build cache that does not exist"
 
 start "post-job on a tight disk escalates to the caches"
 run 91 post-job > /dev/null

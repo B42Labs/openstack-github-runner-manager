@@ -213,9 +213,11 @@ alone.
 **2. Reclaim after every job.** The runner itself invokes the guard through its
 job hooks (`ACTIONS_RUNNER_HOOK_JOB_STARTED` / `_COMPLETED`, registered in the
 runner's `.env`). The post-job pass runs when the job's containers are garbage
-by definition, so it deletes every KinD cluster, exited containers, dangling
-images, and dangling build cache without ever racing a live workload. It keeps
-tagged images and the tool cache, so the next job stays fast. The pre-job pass
+by definition, so it deletes every KinD cluster, exited containers, and dangling
+images without ever racing a live workload. It keeps tagged images, the tool
+cache, and the Docker build cache up to `-disk-guard-build-cache-max` (20 GB by
+default), so the next job stays fast; see
+[What a job finds cached](#what-a-job-finds-cached). The pre-job pass
 normally only looks: if the instance is *already* at the threshold before the
 job starts, it reclaims first and warns in the job log — a job about to run out
 of disk says so at the top of its own log instead of failing obscurely halfway
@@ -223,16 +225,18 @@ through. Neither hook can fail a job: both report what they did and exit zero.
 
 **3. Escalation at the threshold.** Once usage of the filesystem holding
 `/var/lib/docker` reaches `-disk-guard-threshold` (80% by default), the guard
-stops being gentle and also drops every unused image and volume, the whole build
-cache, the runner's `_actions`/`_tool` caches, and purgeable packages. The next
-job re-downloads them; that is the point where being slow beats being full.
+stops being gentle. It first deletes the Go build cache entries no build has
+used for two days. If that does not bring the usage below the threshold, it also
+drops every unused image and volume, the whole build cache, the runner's
+`_actions`/`_tool` caches, and purgeable packages. The next job re-downloads
+them; that is the point where being slow beats being full.
 
 In a job hook, that escalation stops after 60 seconds. A hook runs on the job's
 clock: the runner counts it against the job's `timeout-minutes`, and GitHub has
 no separate limit for hooks. Pruning a backlog of about 100 GB takes more than
 ten minutes, enough to cancel a job whose steps all passed. When the time is up
-the guard cancels the prune. Docker stops it between two objects and keeps what
-it already removed, and the next hook or the timer takes the rest. The runner
+the guard cancels the prune. Docker stops it between two objects, what is already
+removed stays removed, and the next hook or the timer takes the rest. The runner
 caches are cleared only by a pass that still has time left. Deleting the
 finished job's KinD clusters is never cut short, because a half-deleted cluster
 would fail the next job's `kind create cluster`. The cost is that a busy runner
@@ -313,6 +317,26 @@ guard does not reclaim. When that space belongs to the workload, the workload
 needs more room than the volume has: raise `-volume-size` for the instances you
 create next. Existing instances keep the volume they were built with, so
 replacing them (or growing the fleet) is what changes it.
+
+### What a job finds cached
+
+An instance lives on between jobs, so a job finds what earlier jobs on the same
+instance left behind. Nothing is shared between instances, and a rebuild
+(`ogrm update`) starts empty.
+
+| Cache | Kept between jobs | Dropped |
+| --- | --- | --- |
+| Go modules (`~/go/pkg/mod`) | yes | never by the guard |
+| Go build cache (`~/.cache/go-build`) | yes | by Go after five days without use; at the threshold after two |
+| Tagged Docker images | yes | at the threshold, when unused |
+| Docker build cache, with its `RUN --mount=type=cache` mounts | up to `-disk-guard-build-cache-max` | beyond that limit after every job; all of it at the threshold |
+| Toolchains from `setup-go` and the like (`_tool`) | yes | at the threshold |
+| Images inside a KinD cluster | no | with the cluster |
+
+The build cache limit covers Docker's built-in builder. A builder that
+`docker/setup-buildx-action` creates with its default `docker-container` driver
+keeps its cache in a container of its own and deletes it at the end of the job;
+set `driver: docker` in that step to build with the cache the instance keeps.
 
 ## Package upgrades on the instances
 
@@ -696,7 +720,8 @@ Key flags (`create -h` for the full list):
 | `-labels`             | *(none)*             | extra runner labels, comma-separated       |
 | `-keep-volumes`       | `false`              | keep boot volumes when an instance is deleted |
 | `-no-disk-guard`      | `false`              | do not install the [disk guard](#keeping-the-disk-from-filling-up) on the new instances |
-| `-disk-guard-threshold` | `80`               | percent used at which the guard also discards image and tool caches |
+| `-disk-guard-threshold` | `80`               | percent used at which the guard also discards image, build, and tool caches |
+| `-disk-guard-build-cache-max` | `20`         | Docker build cache in GB the guard leaves for the next job |
 | `-disk-guard-interval`  | `15m`              | how often the guard's timer re-checks (the per-job hooks run regardless) |
 | `-plexd-api`, `-plexd-project`, `-plexd-token-file`, `-plexd-ca-file`, `-plexd-download-url` | *(no plexd)* | install plexd on the new instances, see [Reaching the instances through plexd](#reaching-the-instances-through-plexd) |
 | `-availability-zone`  | *(cloud default)*    | AZ for volumes and instances               |
@@ -938,17 +963,18 @@ deregistration GitHub refused, rebuilding in order, stopping on a failed
 rebuild or a runner that never comes online, resuming with `-only`) by one
 whose fake cloud and fake GitHub change state as the loop acts on them.
 
-The disk guard is shell, so it has its own test
-(`hack/test-disk-guard.sh`): it extracts the guard body out of `install.sh`,
-points it at a throw-away directory, and drives every subcommand with
+The disk guard is shell, so it has its own test (`hack/test-disk-guard.sh`): it
+extracts the guard body out of `install.sh`, points it at a throw-away
+directory, and drives every subcommand with
 `docker`/`kind`/`journalctl`/`apt-get`/`du` stubbed out, asserting which reclaim
 steps run — and, just as importantly, which do not (no cluster deletions while a
 job is in flight; no cache purge in the pre-job hook; no hook pruning past its
-time budget). Its breakdown cases check that only an idle timer and the
-`breakdown` subcommand measure, that the hooks print the stored result or say
-there is none, that a failing `df`, `du`, or Docker is reported in words, and
-that a directory name cannot carry a workflow command into the job log. It
-needs neither root nor Docker.
+time budget; no image dropped when trimming the Go build cache was enough). Its
+breakdown cases check that only an idle timer and the `breakdown` subcommand
+measure, that the hooks print the stored result or say there is none, that a
+failing `df`, `du`, or Docker is reported in words, and that a directory name
+cannot carry a workflow command into the job log. It needs neither root nor
+Docker.
 
 The two package-management files `install.sh` writes have a test of their own
 (`hack/test-upgrade-config.sh`). It extracts both from `install.sh`, evaluates

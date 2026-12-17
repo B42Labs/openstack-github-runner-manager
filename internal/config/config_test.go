@@ -64,6 +64,9 @@ func TestApplyDefaults(t *testing.T) {
 	if c.DiskGuardInterval != config.DefaultDiskGuardInterval {
 		t.Errorf("DiskGuardInterval = %s; want %s", c.DiskGuardInterval, config.DefaultDiskGuardInterval)
 	}
+	if c.DiskGuardBuildCacheMax != config.DefaultDiskGuardBuildCacheMax {
+		t.Errorf("DiskGuardBuildCacheMax = %d; want %d", c.DiskGuardBuildCacheMax, config.DefaultDiskGuardBuildCacheMax)
+	}
 }
 
 // TestApplyDefaultsPreservesExplicitChoice ensures a non-zero field is never
@@ -126,6 +129,7 @@ func TestValidateRejects(t *testing.T) {
 		{"guard threshold zero", func(c *config.Config) { c.DiskGuard = true; c.DiskGuardThreshold = 0 }, "out of range"},
 		{"guard threshold full", func(c *config.Config) { c.DiskGuard = true; c.DiskGuardThreshold = 100 }, "out of range"},
 		{"guard interval too short", func(c *config.Config) { c.DiskGuard = true; c.DiskGuardInterval = time.Second }, "too short"},
+		{"guard build cache negative", func(c *config.Config) { c.DiskGuard = true; c.DiskGuardBuildCacheMax = -1 }, "too small"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,6 +155,7 @@ func TestValidateIgnoresDiskGuardSettingsWhenGuardIsOff(t *testing.T) {
 	c.DiskGuard = false
 	c.DiskGuardThreshold = 0
 	c.DiskGuardInterval = 0
+	c.DiskGuardBuildCacheMax = 0
 	if err := c.Validate(); err != nil {
 		t.Fatalf("Validate() rejected ignored disk guard settings: %v", err)
 	}

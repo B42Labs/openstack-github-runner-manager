@@ -51,11 +51,12 @@ type Params struct {
 
 	// DiskGuard turns install.sh's disk guard on: a capped journal, a reclaim
 	// pass hooked into every job, and a timer as the safety net. Threshold
-	// (percent used) and Interval shape it and are only read when DiskGuard
-	// is true.
-	DiskGuard          bool
-	DiskGuardThreshold int
-	DiskGuardInterval  time.Duration
+	// (percent used), Interval, and BuildCacheMax (GB) shape it and are only
+	// read when DiskGuard is true.
+	DiskGuard              bool
+	DiskGuardThreshold     int
+	DiskGuardInterval      time.Duration
+	DiskGuardBuildCacheMax int
 
 	// Plexd, when set, installs the plexd agent ahead of the runner and enrols
 	// the instance as a Node of a plexsphere Project. Nil installs none.
@@ -86,6 +87,9 @@ func Render(p Params) ([]byte, error) {
 		}
 		if p.DiskGuardInterval < time.Minute {
 			return nil, fmt.Errorf("cloudinit: disk guard interval %s is too short (must be >= 1m)", p.DiskGuardInterval)
+		}
+		if p.DiskGuardBuildCacheMax < 1 {
+			return nil, fmt.Errorf("cloudinit: disk guard build cache limit %d GB is too small (must be >= 1)", p.DiskGuardBuildCacheMax)
 		}
 	}
 	if p.Plexd != nil {
@@ -156,6 +160,7 @@ func renderEnv(p Params) string {
 		// Seconds, because the value lands in the timer's OnUnitActiveSec,
 		// where a bare integer is unambiguously seconds — unlike Go's "15m0s".
 		b.WriteString("DISK_GUARD_INTERVAL=" + shellSingleQuote(strconv.Itoa(int(p.DiskGuardInterval.Seconds()))) + "\n")
+		b.WriteString("DISK_GUARD_BUILD_CACHE_MAX=" + shellSingleQuote(strconv.Itoa(p.DiskGuardBuildCacheMax)) + "\n")
 	}
 	return b.String()
 }
